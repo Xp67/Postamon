@@ -40,6 +40,8 @@ export interface ComposeInit {
   reply: MsgRef | null;
   forward: MsgRef | null;
   forwardAttachments: Attachment[];
+  /** File da allegare subito (percorsi), come quelli condivisi da Esplora risorse. */
+  attachments?: string[];
 }
 
 interface Props {
@@ -118,6 +120,12 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
       setError(errorText(e));
     }
   };
+
+  useEffect(() => {
+    if (initial.attachments?.length) void addPaths(initial.attachments);
+    // Solo all'apertura.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // File trascinati sulla finestra mentre si scrive.
   useEffect(() => {

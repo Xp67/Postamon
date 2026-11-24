@@ -54,6 +54,32 @@ delle caselle aziendali, senza il resto di Outlook.
   un Outlook nascosto che continua a scaricare posta e ad applicare le sue regole). Il nuovo Outlook non si può
   leggere. Le animazioni usano anime.js (`src/anim.ts`), che con "meno movimento" di Windows
   porta subito allo stato finale.
+- **Regole** (menu della casella → "Regole e risposte automatiche", o l'icona a imbuto sul messaggio aperto
+  per il suo mittente): ai messaggi che arrivano in Posta in arrivo si applicano, dall'alto in basso, le regole
+  che corrispondono. Condizioni su mittente, destinatari, oggetto, testo, allegati, rubrica (tutte, almeno una, o
+  nessuna = ogni messaggio; più parole separate da virgole valgono come "o"); azioni: spostare in una cartella
+  (anche nuova, creata da lì), nel cestino, inoltrare, segnare come letto, contrassegnare, fermare le regole
+  successive. Più regole insieme: la prima cartella vince, gli inoltri si sommano in un solo messaggio. "Applica
+  ai messaggi già arrivati" fa lo stesso sui messaggi già in Posta in arrivo, senza inoltri. **Importa da
+  Outlook** legge le regole di Outlook classico (stesso meccanismo della rubrica) e le traduce: le eccezioni
+  diventano condizioni "non contiene", le cartelle si ritrovano per nome o si creano sul server (anche quelle
+  "solo questo computer"); le regole con condizioni che Postamon non conosce non si importano, perché varrebbero
+  per più messaggi.
+- **Risposte automatiche** secondo la situazione: in un periodo (ferie, chiusure), fuori dall'orario di lavoro
+  della settimana (una o due fasce per giorno) o finché sono accese (assenza). Modelli pronti con date e orari
+  scritti nel testo, che seguono le modifiche. Partono se la situazione vale sia all'arrivo sia quando Postamon
+  tratta il messaggio; con più risposte valide vince il periodo, poi l'assenza, poi il fuori orario. Mai a
+  newsletter, liste, avvisi automatici, altre risposte automatiche (RFC 3834) e indirizzi "noreply"; allo stesso
+  mittente al massimo una ogni N giorni; oggetto "Risposta automatica: …", con `Auto-Submitted: auto-replied`.
+  Quando una è accesa a mano o per un periodo in corso, la barra laterale lo ricorda.
+- **Come girano**: Aruba non offre ManageSieve (porta 4190 chiusa, provato il 29/10/2026), quindi regole e
+  risposte le applica Postamon, quando la posta arriva e Postamon è aperto (alla riapertura tratta quella
+  arrivata nel frattempo). Ogni messaggio passa una volta sola: l'archivio tiene il segno dell'ultimo guardato
+  (alla prima apertura di una casella la posta che c'è non si tocca) e sul server il messaggio prende la parola
+  chiave `$Postamon`, così un altro Postamon con le stesse regole non inoltra né risponde una seconda volta. Gli
+  inoltri portano `X-Postamon-Forwarded` per non girare in tondo. Inoltri e risposte hanno la copia in Posta
+  inviata; il **Registro** dice che cosa è stato fatto a quale messaggio. Le regole stanno in `rules.json`, una
+  voce per casella.
 - **Barra del titolo nel colore dell'app** (Windows 11): la barra di Windows prende il grigio-azzurro della
   fascia in alto, così a finestra ingrandita non c'è stacco; pulsanti, aggancio ai bordi e doppio clic restano
   quelli di sistema. Su Windows 10 resta la barra normale.
@@ -66,6 +92,22 @@ delle caselle aziendali, senza il resto di Outlook.
   renda predefinito da solo: dal menu della casella, **Apri i link email con Postamon** apre la pagina di
   Impostazioni dove sceglierlo. La disinstallazione toglie la registrazione (`src-tauri/windows/hooks.nsh`); le
   copie di sviluppo (`tauri dev`) non si registrano, per non prendere il posto di quella installata.
+- **Simbolo sull'icona nella barra delle applicazioni** (Windows): il numero dei messaggi da leggere in Posta in
+  arrivo, di tutte le caselle, arrivati da chi è nella rubrica di quella casella; se da leggere ci sono solo
+  messaggi di altri (o più vecchi di quelli in archivio, di cui non si sa il mittente), un pallino senza numero;
+  niente se non c'è niente da leggere. Comando `unread_badge`, disegno in `src/badge.ts` (rosso dei numeri delle
+  caselle, alla scala dello schermo), aggiornato a ogni cambio di contatori o rubrica.
+- **Condividi con Postamon** (tasto destro su uno o più file in Esplora risorse; in Windows 11 sotto "Mostra
+  altre opzioni"): apre un messaggio nuovo nello spazio di lavoro aperto con i file allegati; con un file solo
+  l'oggetto è il suo nome. Se si sta già scrivendo un messaggio, aspetta che lo si chiuda. La versione installata
+  aggiunge la voce a ogni avvio, per l'utente (`HKCU\Software\Classes\*\shell\Postamon.condividi`), e la
+  disinstallazione la toglie. Esplora risorse avvia Postamon una volta per file: ogni avvio lascia i suoi file in
+  una cartella d'attesa (`%TEMP%\Postamon\condivisi-…`, una per eseguibile) e l'evento `share` parte quando
+  smettono di arrivare, così i file scelti insieme vanno nello stesso messaggio anche a Postamon chiuso. Nel
+  menu compatto di Windows 11 e nella finestra "Condividi" di Windows entrano solo le app con un'identità di
+  pacchetto: un pacchetto "sparse" accanto all'exe va bene, ma deve essere firmato con un certificato fidato dal
+  PC (quello non firmato Windows lo rifiuta: "un pacchetto non firmato non può includere attivazioni
+  eseguibili", provato il 10/11/2026 su Windows 11 25H2).
 
 Scorciatoie: `Ctrl+N` nuovo messaggio, `F5` aggiorna, frecce su/giù nell'elenco, `Canc` elimina,
 `Ctrl+Invio` invia, `Esc` chiude la finestra di scrittura.
@@ -217,11 +259,13 @@ POSTAMON_DATA_DIR=<cartella> npm run app            # (dalla radice) Postamon De
 | `src-tauri/src/signatures.rs` | elenco delle firme, pulizia dell'HTML, import da Outlook, immagini come `cid:` |
 | `src-tauri/src/render.rs` | lettura MIME, pulizia dell'HTML, testo per anteprime e citazioni |
 | `src-tauri/src/store.rs` | archivio locale SQLite, rubrica compresa |
-| `src-tauri/src/outlook.rs`, `outlook.ps1` | lettura della rubrica di Outlook (COM via PowerShell) e sua chiusura |
+| `src-tauri/src/outlook.rs`, `outlook.ps1`, `outlook-rules.ps1` | lettura di rubrica e regole di Outlook (COM via PowerShell) e sua chiusura |
+| `src-tauri/src/rules.rs` | regole e risposte automatiche: condizioni, situazioni, applicazione alla posta in arrivo |
 | `src-tauri/src/accounts.rs` | caselle e password |
 | `src-tauri/src/sync.rs` | controllo periodico e notifiche |
 | `src-tauri/src/update.rs` | aggiornamenti automatici dal server della chat |
 | `src-tauri/src/mailto.rs` | link email: lettura del link e registrazione in Windows |
+| `src-tauri/src/share.rs` | "Condividi con Postamon": voce nel menu dei file e file in attesa |
 | `src-tauri/src/chrome.rs` | colore della barra del titolo di Windows |
 | `src-tauri/src/addons.rs` | add-on: catalogo firmato, installazione, server locale isolato, dati |
 | `src-tauri/src/claude/` | Claude: server MCP (`--mcp`), strumenti, conferme, Claude Code e pannello |
@@ -322,6 +366,11 @@ Anthropic, e Postamon dà loro i suoi strumenti con il Model Context Protocol (M
   `claude -p` in streaming. Ha solo gli strumenti di Postamon: niente comandi, file o internet, niente impostazioni
   né altri server MCP dell'utente. «Accedi» apre `claude auth login`. Il modello si sceglie in alto a destra nel
   pannello (Haiku di base): cambiandolo, la conversazione continua con il nuovo modello.
+- **Messaggio aperto**: Claude sa quale messaggio hai aperto (nota in testa a ogni richiesta e strumento
+  `current_message`, anche per Claude Desktop e Claude Code), e la riga sopra la casella di testo lo mostra. La «×»
+  lo toglie finché resta aperto; aprendone un altro si torna alla regola. «Segui il messaggio aperto» accende o
+  spegne la regola (si ricorda, `localStorage`): spenta, Claude vede solo la casella e un messaggio glielo si fa
+  vedere con «Includi».
 - **Claude Desktop e Claude Code**: «Collega», nelle impostazioni del pannello, aggiunge Postamon ai loro server MCP
   (`claude_desktop_config.json`, con una copia di sicurezza, e `claude mcp add --scope user`). Avviano
   `postamon.exe --mcp <cartella dei dati>`, che risponde da solo a `initialize` e `tools/list` e passa le chiamate

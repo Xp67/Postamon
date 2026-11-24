@@ -165,6 +165,115 @@ export interface ImportReport {
   skipped: number;
 }
 
+// ---- regole e risposte automatiche (src-tauri/src/rules.rs) ----
+
+export type RuleField =
+  | "from"
+  | "to"
+  | "subject"
+  | "body"
+  | "subjectOrBody"
+  | "hasAttachments"
+  | "inContacts"
+  | "notInContacts";
+
+export type RuleOp = "contains" | "notContains" | "is";
+
+export interface RuleCondition {
+  field: RuleField;
+  op: RuleOp;
+  /** Basta una delle parole; con "non contiene", nessuna deve esserci. */
+  values: string[];
+}
+
+export interface RuleActions {
+  /** Cartella (nome sul server) in cui spostarlo. */
+  moveTo: string | null;
+  /** Nel cestino. */
+  delete: boolean;
+  /** Indirizzi separati da virgole, vuoto se non si inoltra. */
+  forwardTo: string;
+  markRead: boolean;
+  flag: boolean;
+  /** Le regole che seguono non si guardano più. */
+  stop: boolean;
+}
+
+export interface MailRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** Tutte le condizioni o almeno una; senza condizioni vale per ogni messaggio. */
+  matchAll: boolean;
+  conditions: RuleCondition[];
+  actions: RuleActions;
+}
+
+/** Fascia di lavoro: "09:00"–"13:00". */
+export interface TimeSpan {
+  from: string;
+  to: string;
+}
+
+/** Quando vale una risposta automatica; date "2026-08-08T00:00", ora di questo PC. */
+export type ReplyWhen =
+  | { kind: "always" }
+  | { kind: "period"; from: string; to: string }
+  /** Le fasce di lavoro di ogni giorno, da lunedì a domenica. */
+  | { kind: "outsideHours"; week: TimeSpan[][] };
+
+export interface AutoReply {
+  id: string;
+  name: string;
+  enabled: boolean;
+  when: ReplyWhen;
+  text: string;
+  /** Sotto il testo, la firma delle risposte della casella. */
+  signature: boolean;
+  /** Allo stesso mittente al massimo una risposta ogni tanti giorni. */
+  everyDays: number;
+  onlyContacts: boolean;
+}
+
+export interface MailRules {
+  rules: MailRule[];
+  replies: AutoReply[];
+}
+
+/** Quello che le regole hanno fatto con un messaggio arrivato. */
+export interface RuleLogEntry {
+  id: number;
+  at: number;
+  fromName: string;
+  fromAddr: string;
+  subject: string;
+  rules: string[];
+  done: string[];
+  errors: string[];
+}
+
+export interface ExistingResult {
+  /** Messaggi della Posta in arrivo che corrispondono. */
+  matched: number;
+  applied: number;
+}
+
+/** Regola di Outlook già tradotta per Postamon. */
+export interface OutlookRule {
+  rule: MailRule;
+  /** Cartella che sul server non c'è ancora: va creata prima di salvare. */
+  missingFolder: string | null;
+  /** Parti che restano fuori: si importa lo stesso. */
+  notes: string[];
+  /** Perché non si può importare. */
+  blocked: string | null;
+}
+
+export interface OutlookRuleStore {
+  store: string;
+  rules: OutlookRule[];
+}
+
 export interface ComposeData {
   accountId: string;
   to: string;
@@ -519,6 +628,16 @@ export const api = {
   outlookSignatures: () => invoke<string[]>("signatures_outlook"),
   importOutlookSignatures: (names: string[]) => invoke<Signature[]>("signatures_import_outlook", { names }),
   folders: (accountId: string) => invoke<Folder[]>("folders_list", { accountId }),
+  /** Da leggere in Posta in arrivo di tutte le caselle: da chi è in rubrica e da tutti gli altri. */
+  unreadBadge: () => invoke<{ contacts: number; others: number }>("unread_badge"),
+  createFolder: (accountId: string, name: string) =>
+    invoke<{ name: string; folders: Folder[] }>("folder_create", { accountId, name }),
+  rules: (accountId: string) => invoke<MailRules>("rules_get", { accountId }),
+  saveRules: (accountId: string, rules: MailRules) => invoke<MailRules>("rules_save", { accountId, rules }),
+  rulesLog: (accountId: string) => invoke<RuleLogEntry[]>("rules_log", { accountId }),
+  applyRuleToExisting: (accountId: string, ruleId: string, dryRun: boolean) =>
+    invoke<ExistingResult>("rule_apply_existing", { accountId, ruleId, dryRun }),
+  outlookRules: (accountId: string) => invoke<{ stores: OutlookRuleStore[] }>("outlook_rules", { accountId }),
   sync: (accountId: string, folder: string, refreshFolders: boolean) =>
     invoke<{ newMessages: number }>("sync", { accountId, folder, refreshFolders }),
   messages: (accountId: string, folder: string, limit: number) =>
@@ -593,6 +712,8 @@ export const api = {
 
   /** Link email con cui Windows ha aperto Postamon (una volta sola). */
   mailtoTake: () => invoke<Mailto | null>("mailto_take"),
+  /** File arrivati da "Condividi con Postamon" nel menu di Esplora risorse. */
+  shareTake: () => invoke<string[]>("share_take"),
   mailtoParse: (link: string) => invoke<Mailto | null>("mailto_parse", { link }),
   /** Pagina di Windows dove si sceglie Postamon per i link email. */
   mailtoSettings: () => invoke<void>("mailto_settings"),

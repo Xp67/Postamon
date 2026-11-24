@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use lettre::message::header::ContentType;
+use lettre::message::header::{ContentType, Header, HeaderName, HeaderValue};
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
@@ -18,6 +18,43 @@ pub struct OutgoingFile {
     pub data: Vec<u8>,
 }
 
+/// Messaggio mandato da una regola, non scritto a mano.
+#[derive(Clone, Debug)]
+pub enum Auto {
+    /// Risposta automatica (RFC 3834): chi la riceve non deve rispondere a sua volta.
+    Reply,
+    /// Inoltro di una regola: porta le caselle che l'hanno già inoltrato, questa
+    /// compresa, così non gira in tondo fra due caselle che si inoltrano a vicenda.
+    Forward(Vec<String>),
+}
+
+/// Intestazioni di testo semplice che lettre non conosce.
+macro_rules! text_header {
+    ($name:ident, $header:literal) => {
+        #[derive(Clone)]
+        struct $name(String);
+
+        impl Header for $name {
+            fn name() -> HeaderName {
+                HeaderName::new_from_ascii_str($header)
+            }
+
+            fn parse(s: &str) -> std::result::Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(Self(s.to_string()))
+            }
+
+            fn display(&self) -> HeaderValue {
+                HeaderValue::new(Self::name(), self.0.clone())
+            }
+        }
+    };
+}
+
+text_header!(AutoSubmitted, "Auto-Submitted");
+// Exchange e Outlook non rispondono con un "fuori sede" a un messaggio che lo porta.
+text_header!(AutoResponseSuppress, "X-Auto-Response-Suppress");
+text_header!(PostamonForwarded, "X-Postamon-Forwarded");
+
 pub struct Draft<'a> {
     pub to: &'a str,
     pub cc: &'a str,
@@ -31,6 +68,7 @@ pub struct Draft<'a> {
     pub files: Vec<OutgoingFile>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
+    pub auto: Option<Auto>,
 }
 
 pub fn build(acc: &Account, draft: Draft<'_>) -> Result<Message> {
@@ -57,6 +95,13 @@ pub fn build(acc: &Account, draft: Draft<'_>) -> Result<Message> {
     }
     if let Some(refs) = draft.references {
         b = b.references(refs);
+    }
+    match draft.auto {
+        Some(Auto::Reply) => {
+            b = b.header(AutoSubmitted("auto-replied".into())).header(AutoResponseSuppress("All".into()));
+        }
+        Some(Auto::Forward(chain)) => b = b.header(PostamonForwarded(chain.join(", "))),
+        None => {}
     }
     // Testo, firma e citazione, separati da una riga vuota, in tutte e due le versioni.
     let mut text: Vec<String> = Vec::new();
@@ -235,6 +280,7 @@ mod tests {
             files: Vec::new(),
             in_reply_to: None,
             references: None,
+            auto: None,
         };
         let raw = build(&account(), draft).unwrap().formatted();
         let msg = render::parse(&raw).unwrap();
@@ -265,6 +311,7 @@ mod tests {
             files: vec![OutgoingFile { name: "nota.txt".into(), mime: "text/plain".into(), data: b"ok".to_vec() }],
             in_reply_to: Some("<abc@x.it>".into()),
             references: None,
+            auto: None,
         };
         let msg = build(&account(), draft).unwrap();
         let raw = String::from_utf8(msg.formatted()).unwrap();
@@ -275,5 +322,31 @@ mod tests {
         // il Ccn non deve comparire nelle intestazioni spedite
         assert!(!raw.contains("nascosto@x.it"));
         assert_eq!(msg.envelope().to().len(), 2);
+    }
+
+    #[test]
+    fn automatic_messages_carry_their_headers() {
+        let draft = |auto| Draft {
+            to: "a@x.it",
+            cc: "",
+            bcc: "",
+            subject: "Risposta automatica: Prova",
+            body: "Siamo chiusi",
+            quote: "",
+            signature: None,
+            files: Vec::new(),
+            in_reply_to: None,
+            references: None,
+            auto,
+        };
+        let reply = String::from_utf8(build(&account(), draft(Some(Auto::Reply))).unwrap().formatted()).unwrap();
+        assert!(reply.contains("Auto-Submitted: auto-replied\r\n"));
+        assert!(reply.contains("X-Auto-Response-Suppress: All\r\n"));
+        let chain = vec!["consegne@x.it".to_string(), "m@x.it".to_string()];
+        let fwd = String::from_utf8(build(&account(), draft(Some(Auto::Forward(chain)))).unwrap().formatted()).unwrap();
+        assert!(fwd.contains("X-Postamon-Forwarded: consegne@x.it, m@x.it\r\n"));
+        assert!(!fwd.contains("Auto-Submitted"));
+        let by_hand = String::from_utf8(build(&account(), draft(None)).unwrap().formatted()).unwrap();
+        assert!(!by_hand.contains("Auto-Submitted") && !by_hand.contains("X-Postamon"));
     }
 }

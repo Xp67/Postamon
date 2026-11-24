@@ -33,6 +33,8 @@ const HEADER_QUERY: &str = "(UID FLAGS RFC822.SIZE INTERNALDATE RFC822.HEADER)";
 pub struct Conn {
     pub session: Session,
     selected: Option<String>,
+    /// La cartella selezionata accetta parole chiave nuove (PERMANENTFLAGS con `\*`).
+    keywords: bool,
     caps: HashSet<String>,
     last_used: Instant,
 }
@@ -79,7 +81,7 @@ pub async fn connect(acc: &Account, password: &str) -> Result<Conn> {
             _ => None,
         })
         .collect();
-    Ok(Conn { session, selected: None, caps, last_used: Instant::now() })
+    Ok(Conn { session, selected: None, keywords: false, caps, last_used: Instant::now() })
 }
 
 // ---- connessioni condivise ----
@@ -311,6 +313,7 @@ pub struct SyncOutcome {
 pub async fn sync_folder(c: &mut Conn, store: &Store, account: &str, folder: &str) -> Result<SyncOutcome> {
     let mbox = c.session.select(folder).await?;
     c.selected = Some(folder.to_string());
+    c.keywords = accepts_keywords(&mbox);
     let validity = mbox.uid_validity.unwrap_or(0);
     if store.uidvalidity(account, folder)? != Some(validity) {
         store.reset_folder(account, folder, validity)?;
@@ -452,10 +455,15 @@ fn uid_set(uids: &[u32]) -> String {
 async fn ensure_selected(c: &mut Conn, folder: &str) -> Result<()> {
     if c.selected.as_deref() != Some(folder) {
         c.selected = None;
-        c.session.select(folder).await?;
+        let mbox = c.session.select(folder).await?;
         c.selected = Some(folder.to_string());
+        c.keywords = accepts_keywords(&mbox);
     }
     Ok(())
+}
+
+fn accepts_keywords(mbox: &async_imap::types::Mailbox) -> bool {
+    mbox.permanent_flags.iter().any(|f| matches!(f, Flag::MayCreate))
 }
 
 // ---- messaggi ----
@@ -477,6 +485,23 @@ pub async fn fetch_bodies(c: &mut Conn, folder: &str, uids: &[u32]) -> Result<Ve
         .filter_map(|f| {
             let uid = f.uid.filter(|u| wanted.contains(u))?;
             Some((uid, f.body()?.to_vec()))
+        })
+        .collect())
+}
+
+/// Solo le intestazioni, senza segnare i messaggi come letti.
+pub async fn fetch_header_bytes(c: &mut Conn, folder: &str, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>)>> {
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure_selected(c, folder).await?;
+    let wanted: HashSet<u32> = uids.iter().copied().collect();
+    let fetches: Vec<Fetch> = c.session.uid_fetch(uid_set(uids), "(UID RFC822.HEADER)").await?.try_collect().await?;
+    Ok(fetches
+        .iter()
+        .filter_map(|f| {
+            let uid = f.uid.filter(|u| wanted.contains(u))?;
+            Some((uid, f.header()?.to_vec()))
         })
         .collect())
 }
@@ -526,6 +551,102 @@ pub async fn append(c: &mut Conn, folder: &str, raw: &[u8], flags: &str) -> Resu
     Ok(())
 }
 
+/// Prende in carico per le regole i messaggi che nessun altro Postamon ha già
+/// trattato: quelli ancora senza la parola chiave `keyword`, che la ricevono
+/// adesso. Se il server non accetta parole chiave restituisce tutti quelli
+/// ancora presenti, e ognuno fa da sé.
+pub async fn claim(c: &mut Conn, folder: &str, uids: &[u32], keyword: &str) -> Result<Vec<u32>> {
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure_selected(c, folder).await?;
+    let wanted: HashSet<u32> = uids.iter().copied().collect();
+    let fetches: Vec<Fetch> = c.session.uid_fetch(uid_set(uids), "(UID FLAGS)").await?.try_collect().await?;
+    let mut free: Vec<u32> = fetches
+        .iter()
+        .filter_map(|f| {
+            let uid = f.uid.filter(|u| wanted.contains(u))?;
+            let taken = f.flags().any(|flag| match flag {
+                Flag::Custom(k) => k.eq_ignore_ascii_case(keyword),
+                Flag::Deleted => true,
+                _ => false,
+            });
+            (!taken).then_some(uid)
+        })
+        .collect();
+    free.sort_unstable();
+    free.dedup();
+    if !free.is_empty() && c.keywords {
+        let _: Vec<Fetch> =
+            c.session.uid_store(uid_set(&free), format!("+FLAGS.SILENT ({keyword})")).await?.try_collect().await?;
+    }
+    Ok(free)
+}
+
+/// Crea una cartella accanto alle altre (dentro "INBOX." sui server che le
+/// tengono lì, come Aruba) e restituisce il suo nome sul server. Se c'è già,
+/// restituisce quella.
+pub async fn create_folder(c: &mut Conn, display: &str) -> Result<String> {
+    let display = display.trim();
+    if display.is_empty() {
+        return Err(anyhow!("Scrivi il nome della cartella"));
+    }
+    let names: Vec<async_imap::types::Name> = c.session.list(Some(""), Some("*")).await?.try_collect().await?;
+    let delim = names
+        .iter()
+        .find(|n| n.name().eq_ignore_ascii_case("INBOX"))
+        .and_then(|n| n.delimiter())
+        .or_else(|| names.iter().find_map(|n| n.delimiter()))
+        .unwrap_or("/")
+        .to_string();
+    if display.contains(delim.as_str()) {
+        return Err(anyhow!("Il nome della cartella non può contenere «{delim}»"));
+    }
+    let prefix = format!("INBOX{delim}");
+    let nested = names.iter().any(|n| {
+        n.name().len() > prefix.len() && n.name().get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
+    });
+    let name = if nested { format!("{prefix}{}", encode_utf7(display)) } else { encode_utf7(display) };
+    if let Some(existing) = names.iter().find(|n| n.name().eq_ignore_ascii_case(&name)) {
+        return Ok(existing.name().to_string());
+    }
+    c.session.create(&name).await.with_context(|| format!("Creazione della cartella «{display}» non riuscita"))?;
+    // Alcuni programmi mostrano solo le cartelle "sottoscritte".
+    let _ = c.session.subscribe(&name).await;
+    Ok(name)
+}
+
+/// Codifica un nome di cartella in UTF-7 modificato, il contrario di `decode_utf7`.
+pub fn encode_utf7(s: &str) -> String {
+    fn flush(out: &mut String, pending: &mut Vec<u16>) {
+        if pending.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = pending.iter().flat_map(|u| u.to_be_bytes()).collect();
+        out.push('&');
+        out.push_str(&base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes).replace('/', ","));
+        out.push('-');
+        pending.clear();
+    }
+    let mut out = String::new();
+    let mut pending: Vec<u16> = Vec::new();
+    for ch in s.chars() {
+        if (' '..='~').contains(&ch) {
+            flush(&mut out, &mut pending);
+            if ch == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            let mut buf = [0u16; 2];
+            pending.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+    }
+    flush(&mut out, &mut pending);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +657,16 @@ mod tests {
         assert_eq!(decode_utf7("Soci &- Partner"), "Soci & Partner");
         assert_eq!(decode_utf7("INBOX"), "INBOX");
         assert_eq!(decode_utf7("&ZeVnLIqe-"), "日本語");
+    }
+
+    #[test]
+    fn encodes_modified_utf7() {
+        assert_eq!(encode_utf7("Attività"), "Attivit&AOA-");
+        assert_eq!(encode_utf7("Soci & Partner"), "Soci &- Partner");
+        assert_eq!(encode_utf7("Fatture"), "Fatture");
+        for name in ["Attività", "日本語", "Più à è ì", "Città & Co.", "😀 emoji"] {
+            assert_eq!(decode_utf7(&encode_utf7(name)), name);
+        }
     }
 
     #[test]

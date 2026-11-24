@@ -9,6 +9,7 @@ import {
   Flag,
   Forward,
   ImageOff,
+  ListFilter,
   LoaderCircle,
   Mail,
   MailOpen,
@@ -53,6 +54,8 @@ interface Props {
   suggestCompany: (address: string) => Promise<string | null>;
   /** Aziende già in rubrica, proposte nel campo "Azienda". */
   companyNames: string[];
+  /** Regola nuova per i messaggi di questo mittente (assente se il mittente è la casella stessa). */
+  onCreateRule?: () => void;
 }
 
 function attachmentIcon(a: Attachment) {
@@ -217,6 +220,16 @@ export function Reader(props: Props) {
           </button>
         ))}
         <span className="spacer" />
+        {props.onCreateRule && (
+          <button
+            className="btn btn-ghost icon-btn"
+            onClick={props.onCreateRule}
+            title="Crea una regola per i messaggi di questo mittente"
+            aria-label="Crea una regola per i messaggi di questo mittente"
+          >
+            <ListFilter />
+          </button>
+        )}
         <button
           className="btn btn-ghost icon-btn"
           onClick={props.onToggleSeen}

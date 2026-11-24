@@ -683,6 +683,7 @@ async fn send_email(app: &AppHandle, state: &Arc<AppState>, client: &str, args: 
                 references: d.references,
                 reply: d.reply,
                 forward: None,
+                auto: None,
             };
             let report = commands::send_message(&app2, &state2, input).await?;
             Ok(match report.warning {

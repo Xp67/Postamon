@@ -13,11 +13,13 @@ use crate::AppState;
 use crate::accounts::{self, Account};
 use crate::render::{self, Attachment, Rendered, format_person};
 use crate::store::{
-    Company, CompanyInput, Contact, ContactInput, Flag, Folder, ImportReport, SavedCompany, SavedContact, Summary,
+    Company, CompanyInput, Contact, ContactInput, Flag, Folder, ImportReport, RuleLog, SavedCompany, SavedContact,
+    Summary,
 };
 use crate::signatures::{self, Signature};
-use crate::outlook::{self, OutlookBook};
-use crate::{addons, claude, craft, imap, interno, mailto, smtp, sync, update};
+use crate::outlook::{self, OutlookBook, OutlookRules};
+use crate::rules::{self, MailRules};
+use crate::{addons, claude, craft, imap, interno, mailto, share, smtp, sync, update};
 
 type Res<T> = std::result::Result<T, String>;
 type St<'a> = State<'a, Arc<AppState>>;
@@ -209,6 +211,35 @@ pub fn folders_list(state: St<'_>, account_id: String) -> Res<Vec<Folder>> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UnreadBadge {
+    /// Da leggere in Posta in arrivo, di tutte le caselle, da chi è nella loro rubrica.
+    contacts: u32,
+    /// Tutti gli altri da leggere, anche quelli che l'archivio non ha ancora.
+    others: u32,
+}
+
+/// Conteggi per l'icona di Postamon nella barra delle applicazioni.
+#[tauri::command]
+pub fn unread_badge(state: St<'_>) -> Res<UnreadBadge> {
+    let run = || -> Result<UnreadBadge> {
+        let mut badge = UnreadBadge { contacts: 0, others: 0 };
+        for acc in state.accounts.all() {
+            let folders = state.store.folders(&acc.id)?;
+            let Some(inbox) = folders.iter().find(|f| f.role.as_deref() == Some("inbox")) else {
+                continue;
+            };
+            let (from_contacts, from_others) = state.store.unread_by_contact(&acc.id, &inbox.name)?;
+            badge.contacts += from_contacts;
+            // Il server ne può contare di più (più vecchi di quelli in archivio): mittente sconosciuto.
+            badge.others += from_others + inbox.unseen.saturating_sub(from_contacts + from_others);
+        }
+        Ok(badge)
+    };
+    run().map_err(fail)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncReport {
     new_messages: usize,
 }
@@ -243,6 +274,11 @@ async fn run_sync(
         }
         Ok::<_, anyhow::Error>(outcome)
     })?;
+    if folder == "INBOX"
+        && let Err(e) = rules::apply_new(app, state, &acc).await
+    {
+        eprintln!("regole di {}: {e:#}", acc.email);
+    }
     // Anteprime dei messaggi recenti in sottofondo.
     let (app, state, acc, folder) = (app.clone(), state.clone(), acc.clone(), folder.to_string());
     tauri::async_runtime::spawn(async move {
@@ -253,6 +289,80 @@ async fn run_sync(
         }
     });
     Ok(SyncReport { new_messages: outcome.new_uids.len() })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedFolder {
+    /// Nome sul server.
+    name: String,
+    folders: Vec<Folder>,
+}
+
+#[tauri::command]
+pub async fn folder_create(state: St<'_>, account_id: String, name: String) -> Res<CreatedFolder> {
+    let run = async {
+        let acc = state.accounts.get(&account_id)?;
+        let created = with_imap!(state, acc, |c| async {
+            let created = imap::create_folder(c, &name).await?;
+            let list = imap::list_folders(c).await?;
+            state.store.replace_folders(&acc.id, &list)?;
+            Ok::<_, anyhow::Error>(created)
+        })?;
+        Ok::<_, anyhow::Error>(CreatedFolder { name: created, folders: state.store.folders(&acc.id)? })
+    };
+    run.await.map_err(fail)
+}
+
+// ---- regole e risposte automatiche ----
+
+#[tauri::command]
+pub fn rules_get(state: St<'_>, account_id: String) -> MailRules {
+    state.rules.get(&account_id)
+}
+
+/// Salva regole e risposte della casella; restituisce quelle ripulite.
+#[tauri::command]
+pub fn rules_save(state: St<'_>, account_id: String, rules: MailRules) -> Res<MailRules> {
+    let run = || -> Result<MailRules> {
+        let acc = state.accounts.get(&account_id)?;
+        let clean = rules::normalize(rules, &state.store.folders(&acc.id)?, &acc.email)?;
+        state.rules.set(&acc.id, clean.clone())?;
+        Ok(clean)
+    };
+    run().map_err(fail)
+}
+
+#[tauri::command]
+pub fn rules_log(state: St<'_>, account_id: String) -> Res<Vec<RuleLog>> {
+    state.store.rule_log(&account_id).map_err(fail)
+}
+
+/// Una regola salvata sui messaggi già in Posta in arrivo; con `dry_run`
+/// conta soltanto quelli che corrispondono.
+#[tauri::command]
+pub async fn rule_apply_existing(
+    app: AppHandle,
+    state: St<'_>,
+    account_id: String,
+    rule_id: String,
+    dry_run: bool,
+) -> Res<rules::Existing> {
+    let run = async {
+        let acc = state.accounts.get(&account_id)?;
+        rules::apply_existing(&app, &state, &acc, &rule_id, dry_run).await
+    };
+    run.await.map_err(fail)
+}
+
+/// Regole di Outlook su questo PC, tradotte per le cartelle della casella.
+#[tauri::command]
+pub async fn outlook_rules(state: St<'_>, account_id: String) -> Res<OutlookRules> {
+    let run = async {
+        let folders = state.store.folders(&account_id)?;
+        outlook::read_rules(&state.temp_dir, &folders).await
+    };
+    run.await.map_err(fail)
 }
 
 // ---- messaggi ----
@@ -856,6 +966,9 @@ pub struct Outgoing {
     pub(crate) references: Option<String>,
     pub(crate) reply: Option<MsgRef>,
     pub(crate) forward: Option<MsgRef>,
+    /// Inoltro o risposta di una regola (mai dall'interfaccia).
+    #[serde(skip)]
+    pub(crate) auto: Option<smtp::Auto>,
 }
 
 #[derive(Serialize)]
@@ -911,6 +1024,7 @@ pub(crate) async fn send_message(app: &AppHandle, state: &AppState, input: Outgo
             files,
             in_reply_to: input.in_reply_to.clone(),
             references: input.references.clone(),
+            auto: input.auto.clone(),
         },
     )?;
     let password = accounts::password(&acc)?;
@@ -1203,6 +1317,12 @@ pub fn update_install(state: St<'_>) -> Res<()> {
 #[tauri::command]
 pub fn mailto_take(state: St<'_>) -> Option<mailto::Mailto> {
     state.mailto.lock().unwrap_or_else(|p| p.into_inner()).take()
+}
+
+/// File arrivati da "Condividi con Postamon", una volta sola.
+#[tauri::command]
+pub fn share_take() -> Vec<String> {
+    share::take(&share::spool_dir())
 }
 
 /// Link email cliccato dentro un messaggio.

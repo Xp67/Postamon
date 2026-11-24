@@ -8,16 +8,20 @@
 //! - `smtp`: composizione e invio dei messaggi.
 //! - `render`: lettura MIME e preparazione dell'HTML da mostrare, ripulito.
 //! - `sync`: controllo periodico della posta in arrivo e notifiche.
+//! - `rules`: regole della posta in arrivo e risposte automatiche.
 //! - `craft`: anteprima degli allegati con le app ArtCraft e loro installazione.
 //! - `interno`: chat interna con il server Postamon interno.
 //! - `update`: aggiornamenti automatici dal server interno.
 //! - `addons`: add-on installati dal catalogo firmato, serviti isolati.
 //! - `mailto`: Postamon come programma per i link email.
+//! - `share`: "Condividi con Postamon" nel menu dei file di Esplora risorse.
 //! - `claude`: gli strumenti di Postamon per Claude (MCP) e il pannello Claude.
 //! - `commands`: i comandi chiamati dall'interfaccia.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tauri::{Emitter, Manager};
 
@@ -53,6 +57,8 @@ mod interno;
 mod mailto;
 mod outlook;
 mod render;
+mod rules;
+mod share;
 mod signatures;
 mod smtp;
 mod store;
@@ -62,6 +68,7 @@ mod update;
 pub struct AppState {
     pub accounts: accounts::Accounts,
     pub signatures: signatures::Signatures,
+    pub rules: rules::Rules,
     pub store: store::Store,
     pub imap: imap::Pool,
     pub craft: craft::Craft,
@@ -71,6 +78,9 @@ pub struct AppState {
     pub claude: claude::Claude,
     /// Link email con cui è stato aperto Postamon, finché l'interfaccia non lo prende.
     pub mailto: Mutex<Option<mailto::Mailto>>,
+    /// Avvii con file da condividere arrivati finora: l'evento `share` parte
+    /// quando smettono di arrivare.
+    pub share_signal: AtomicU64,
     /// Cartella dove si scrivono gli allegati aperti con un altro programma.
     pub temp_dir: PathBuf,
 }
@@ -83,6 +93,10 @@ pub fn run_mcp() -> Option<i32> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Prima dell'istanza unica: anche un avvio che passa il turno lascia i suoi file.
+    if let Err(e) = share::queue_from_args(&share::spool_dir(), std::env::args().skip(1)) {
+        eprintln!("file condivisi non messi in attesa: {e:#}");
+    }
     tauri::Builder::default()
         // Un solo Postamon aperto: un secondo avvio porta in primo piano la
         // finestra che c'è già (due copie controllerebbero la posta due volte)
@@ -93,6 +107,20 @@ pub fn run() {
             {
                 *state.mailto.lock().unwrap_or_else(|p| p.into_inner()) = Some(link);
                 let _ = app.emit("mailto", ());
+            }
+            if share::has_flag(&args)
+                && let Some(state) = app.try_state::<Arc<AppState>>()
+            {
+                // Esplora risorse avvia Postamon una volta per file: si aspetta
+                // che smetta, così i file scelti insieme vanno in un messaggio solo.
+                let n = state.share_signal.fetch_add(1, Ordering::SeqCst) + 1;
+                let (app, state) = (app.clone(), state.inner().clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(700));
+                    if state.share_signal.load(Ordering::SeqCst) == n {
+                        let _ = app.emit("share", ());
+                    }
+                });
             }
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -123,6 +151,7 @@ pub fn run() {
             let state = Arc::new(AppState {
                 accounts,
                 signatures,
+                rules: rules::Rules::load(dir.join("rules.json"))?,
                 store: store::Store::open(&dir.join("posta.sqlite"))?,
                 imap: imap::Pool::default(),
                 craft: craft::Craft::start(dir.join("craft"))?,
@@ -131,6 +160,7 @@ pub fn run() {
                 addons: addons::Addons::start(dir.join("addons"))?,
                 claude: claude::Claude::start(&dir)?,
                 mailto: Mutex::new(mailto::from_args(std::env::args().skip(1))),
+                share_signal: AtomicU64::new(0),
                 temp_dir: std::env::temp_dir().join("Postamon"),
             });
             app.manage(state.clone());
@@ -143,6 +173,10 @@ pub fn run() {
             #[cfg(all(windows, not(debug_assertions)))]
             if let Err(e) = mailto::register(&app.package_info().name, "Posta e chat interna") {
                 eprintln!("registrazione per i link email non riuscita: {e:#}");
+            }
+            #[cfg(all(windows, not(debug_assertions)))]
+            if let Err(e) = share::register(&app.package_info().name) {
+                eprintln!("voce «Condividi con» non aggiunta: {e:#}");
             }
             state.interno.start_all(app.handle());
             state.claude.serve(app.handle().clone(), state.clone());
@@ -163,6 +197,7 @@ pub fn run() {
             commands::signatures_outlook,
             commands::signatures_import_outlook,
             commands::folders_list,
+            commands::unread_badge,
             commands::sync,
             commands::messages_list,
             commands::messages_load_older,
@@ -183,6 +218,12 @@ pub fn run() {
             commands::address_book_company_save,
             commands::address_book_import,
             commands::outlook_contacts,
+            commands::rules_get,
+            commands::rules_save,
+            commands::rules_log,
+            commands::rule_apply_existing,
+            commands::outlook_rules,
+            commands::folder_create,
             commands::files_info,
             commands::compose_from,
             commands::message_send,
@@ -212,6 +253,7 @@ pub fn run() {
             commands::mailto_take,
             commands::mailto_parse,
             commands::mailto_settings,
+            commands::share_take,
             commands::claude_status,
             commands::claude_set_enabled,
             commands::claude_set_model,

@@ -23,6 +23,7 @@ import {
   type CraftStatus,
   type Folder,
   type InstalledAddon,
+  type MailRules,
   type Mailto,
   type MailUpdated,
   type MessagePage,
@@ -54,18 +55,30 @@ import { Help } from "./components/Help";
 import { MessageList } from "./components/MessageList";
 import { Rail } from "./components/Rail";
 import { Reader } from "./components/Reader";
+import { RulesDialog, type RulesOpen } from "./components/RulesDialog";
 import { SignaturesDialog } from "./components/SignaturesDialog";
 import { Sidebar } from "./components/Sidebar";
 import { Viewer, type ViewerState } from "./components/Viewer";
+import { showBadge } from "./badge";
 
 const PAGE = 200;
 const CLAUDE_OPEN_KEY = "postamon.claude-open";
+const CLAUDE_FOLLOW_KEY = "postamon.claude-segui";
 
 function claudeWasOpen(): boolean {
   try {
     return localStorage.getItem(CLAUDE_OPEN_KEY) === "1";
   } catch {
     return false;
+  }
+}
+
+/** Claude segue il messaggio aperto, se l'utente non l'ha spento. */
+function claudeFollows(): boolean {
+  try {
+    return localStorage.getItem(CLAUDE_FOLLOW_KEY) !== "0";
+  } catch {
+    return true;
   }
 }
 
@@ -90,6 +103,8 @@ export default function App() {
   const [compose, setCompose] = useState<ComposeInit | null>(null);
   const [addingAccount, setAddingAccount] = useState(false);
   const [signatureFor, setSignatureFor] = useState<Account | null>(null);
+  const [mailRules, setMailRules] = useState<Record<string, MailRules>>({});
+  const [rulesOpen, setRulesOpen] = useState<RulesOpen | null>(null);
   const [toast, setToast] = useState<{ text: string; kind: ToastKind } | null>(null);
   const [craftStatus, setCraftStatus] = useState<CraftStatus | null>(null);
   const [craftSetup, setCraftSetup] = useState(false);
@@ -117,6 +132,9 @@ export default function App() {
   // Pannello Claude: resta montato dopo la prima apertura, così una risposta
   // in corso non si perde chiudendolo.
   const [claudeOpen, setClaudeOpen] = useState(claudeWasOpen);
+  const [claudeFollow, setClaudeFollow] = useState(claudeFollows);
+  // Messaggio tolto o aggiunto a mano: vale finché resta aperto quello.
+  const [claudeOverride, setClaudeOverride] = useState<{ key: string; on: boolean } | null>(null);
   const [claudeMounted, setClaudeMounted] = useState(claudeOpen);
   const [claudeStatus, setClaudeStatus] = useState<ClaudeStatus | null>(null);
   // Azioni chieste da Claude che aspettano la conferma.
@@ -149,6 +167,15 @@ export default function App() {
       const [list, cards] = await Promise.all([api.addressBook(accountId), api.companies(accountId)]);
       setBooks((prev) => ({ ...prev, [accountId]: list }));
       setCompanies((prev) => ({ ...prev, [accountId]: cards }));
+    } catch {
+      // casella appena tolta
+    }
+  }, []);
+
+  const loadRules = useCallback(async (accountId: string) => {
+    try {
+      const rules = await api.rules(accountId);
+      setMailRules((prev) => ({ ...prev, [accountId]: rules }));
     } catch {
       // casella appena tolta
     }
@@ -288,7 +315,10 @@ export default function App() {
     void (async () => {
       const list = await api.accounts();
       setAccounts(list);
-      list.forEach((a) => void loadBook(a.id));
+      list.forEach((a) => {
+        void loadBook(a.id);
+        void loadRules(a.id);
+      });
       await Promise.all(list.map((a) => loadFolders(a.id)));
       if (list.length > 0) {
         selectFolder(list[0].id, "INBOX", false);
@@ -299,7 +329,17 @@ export default function App() {
       setCraftStatus(status);
       if (list.length > 0 && status.missing.length > 0) setCraftSetup(true);
     })();
-  }, [loadFolders, loadBook, selectFolder, syncFolder]);
+  }, [loadFolders, loadBook, loadRules, selectFolder, syncFolder]);
+
+  // Simbolo sull'icona nella barra delle applicazioni: i contatori delle cartelle
+  // cambiano a ogni messaggio letto o arrivato, la rubrica a ogni contatto.
+  useEffect(() => {
+    if (!accounts) return;
+    void api
+      .unreadBadge()
+      .then((b) => showBadge(b.contacts, b.others))
+      .catch(() => {});
+  }, [accounts, folders, books]);
 
   // Messaggi da leggere nelle chat delle caselle, per i numeri sulle icone.
   useEffect(() => {
@@ -439,7 +479,7 @@ export default function App() {
   );
 
   const newMessage = useCallback(
-    (fields: Partial<Mailto> = {}) => {
+    (fields: Partial<Mailto> & { attachments?: string[] } = {}) => {
       if (!accounts?.length) return;
       const account = accounts.find((a) => a.id === currentRef.current?.accountId) ?? accounts[0];
       setCompose({
@@ -456,6 +496,7 @@ export default function App() {
         reply: null,
         forward: null,
         forwardAttachments: [],
+        attachments: fields.attachments,
       });
     },
     [accounts],
@@ -479,6 +520,26 @@ export default function App() {
     if (!accounts?.length || composeOpen) return;
     void api.mailtoTake().then((link) => link && newMessage(link));
   }, [accounts, composeOpen, mailtoSignal, newMessage]);
+
+  // File condivisi da Esplora risorse (tasto destro → "Condividi con Postamon"):
+  // un nuovo messaggio con i file allegati, come per i link email.
+  const [shareSignal, setShareSignal] = useState(0);
+  useEffect(() => {
+    const unlisten = listen("share", () => {
+      if (composeOpenRef.current) showToast("I file condivisi si allegano a un nuovo messaggio quando chiudi quello che stai scrivendo");
+      setShareSignal((n) => n + 1);
+    });
+    return () => void unlisten.then((f) => f());
+  }, [showToast]);
+  useEffect(() => {
+    if (!accounts?.length || composeOpen) return;
+    void api.shareTake().then((files) => {
+      if (!files.length) return;
+      // Con un file solo l'oggetto è il suo nome.
+      const name = files.length === 1 ? (files[0].split(/[\\/]/).pop() ?? "") : "";
+      newMessage({ subject: name, attachments: files });
+    });
+  }, [accounts, composeOpen, shareSignal, newMessage]);
 
   // ---- Claude ----
 
@@ -536,17 +597,35 @@ export default function App() {
     }
   };
 
-  // Claude sa cosa sta guardando l'utente («riassumi questo messaggio»).
+  // Claude sa cosa sta guardando l'utente («riassumi questo messaggio»), a
+  // meno che il messaggio aperto sia stato tolto o che non lo segua più.
+  const selectedKey = current && selectedUid !== null ? `${current.accountId}/${current.folder}/${selectedUid}` : null;
+  const openKey = view === "mail" ? selectedKey : null;
+  const claudeFocus = openKey !== null && (claudeOverride?.key === openKey ? claudeOverride.on : claudeFollow);
+  // Togliere o includere vale per il messaggio aperto: aprendone un altro si torna alla regola.
+  useEffect(() => {
+    setClaudeOverride((o) => (o && o.key !== selectedKey ? null : o));
+  }, [selectedKey]);
   useEffect(() => {
     void api
       .claudeContext({
         accountId: current?.accountId ?? null,
         folder: view === "mail" ? (current?.folder ?? null) : null,
-        uid: view === "mail" ? selectedUid : null,
+        uid: claudeFocus ? selectedUid : null,
         composeOpen,
       })
       .catch(() => {});
-  }, [current, view, selectedUid, composeOpen]);
+  }, [current, view, selectedUid, composeOpen, claudeFocus]);
+
+  const followOpenMessage = (on: boolean) => {
+    setClaudeFollow(on);
+    setClaudeOverride(null);
+    try {
+      localStorage.setItem(CLAUDE_FOLLOW_KEY, on ? "1" : "0");
+    } catch {
+      // alla prossima apertura torna a seguirlo
+    }
+  };
 
   // Messaggio preparato da Claude: si apre nella finestra di scrittura.
   useEffect(() => {
@@ -952,6 +1031,8 @@ export default function App() {
             selectFolder(currentAccount.id, folder);
           }}
           onEditSignature={setSignatureFor}
+          rules={mailRules[currentAccount.id]}
+          onOpenRules={(tab, replyId) => setRulesOpen({ accountId: currentAccount.id, tab, replyId })}
           onRemoveAccount={(a) => void removeAccount(a)}
           onMailtoSettings={() => void api.mailtoSettings().catch((e) => showToast(errorText(e), "error"))}
           chatActive={view === "chat"}
@@ -1057,6 +1138,16 @@ export default function App() {
               setContactSel(c.id);
               setView("contacts");
             }}
+            onCreateRule={
+              opened?.fromAddr && opened.fromAddr.toLowerCase() !== currentAccount.email.toLowerCase()
+                ? () =>
+                    setRulesOpen({
+                      accountId: currentAccount.id,
+                      tab: "rules",
+                      ruleFrom: { name: opened.fromName, address: opened.fromAddr },
+                    })
+                : undefined
+            }
           />
         </section>
           </>
@@ -1067,6 +1158,10 @@ export default function App() {
             status={claudeStatus}
             onRefresh={refreshClaude}
             openSubject={view === "mail" && opened ? opened.subject : null}
+            focused={claudeFocus}
+            follow={claudeFollow}
+            onFollow={followOpenMessage}
+            onFocus={(on) => openKey && setClaudeOverride({ key: openKey, on })}
             onToast={showToast}
             onClose={toggleClaude}
           />
@@ -1153,6 +1248,18 @@ export default function App() {
           accountId={signatureFor.id}
           onClose={() => setSignatureFor(null)}
           onAccounts={setAccounts}
+        />
+      )}
+
+      {rulesOpen && accounts?.some((a) => a.id === rulesOpen.accountId) && (
+        <RulesDialog
+          account={accounts.find((a) => a.id === rulesOpen.accountId)!}
+          folders={folders[rulesOpen.accountId] ?? []}
+          initial={rulesOpen}
+          onClose={() => setRulesOpen(null)}
+          onSaved={(rules) => setMailRules((prev) => ({ ...prev, [rulesOpen.accountId]: rules }))}
+          onFolders={(list) => setFolders((prev) => ({ ...prev, [rulesOpen.accountId]: list }))}
+          onToast={showToast}
         />
       )}
 

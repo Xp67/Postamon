@@ -6,9 +6,11 @@ import {
   FileText,
   Folder as FolderIcon,
   Inbox,
+  ListFilter,
   LoaderCircle,
   MailCheck,
   MessagesSquare,
+  Reply,
   Send,
   ShieldAlert,
   Signature,
@@ -16,8 +18,10 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react";
-import type { Account, Folder, FolderRole } from "../api";
+import type { Account, Folder, FolderRole, MailRules } from "../api";
+import { parseLocal, shortStamp, shownReply } from "../rules";
 import { AddonIcon, type AddonEntry } from "./AddonFrame";
+import type { RulesTab } from "./RulesDialog";
 
 const ROLE_ICONS: Record<FolderRole, typeof Inbox> = {
   inbox: Inbox,
@@ -43,6 +47,9 @@ interface Props {
   contactsActive: boolean;
   onOpenContacts: () => void;
   onEditSignature: (account: Account) => void;
+  /** Regole e risposte della casella, per ricordare quando una risposta automatica è attiva. */
+  rules: MailRules | undefined;
+  onOpenRules: (tab: RulesTab, replyId?: string) => void;
   onRemoveAccount: (account: Account) => void;
   /** Pagina di Windows dove si sceglie Postamon per i link email. */
   onMailtoSettings: () => void;
@@ -67,6 +74,8 @@ export function Sidebar({
   contactsActive,
   onOpenContacts,
   onEditSignature,
+  rules,
+  onOpenRules,
   onRemoveAccount,
   onMailtoSettings,
   addonViews,
@@ -76,6 +85,16 @@ export function Sidebar({
   const [menu, setMenu] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const head = useRef<HTMLDivElement>(null);
+  const [now, setNow] = useState(() => new Date());
+
+  // Un periodo di ferie comincia e finisce anche a finestra aperta.
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const reply = shownReply(rules, now);
+  const until = reply?.when.kind === "period" ? parseLocal(reply.when.to) : null;
 
   useEffect(() => {
     setMenu(false);
@@ -124,6 +143,15 @@ export function Sidebar({
             <button
               onClick={() => {
                 setMenu(false);
+                onOpenRules("rules");
+              }}
+            >
+              <ListFilter />
+              Regole e risposte automatiche
+            </button>
+            <button
+              onClick={() => {
+                setMenu(false);
                 onMailtoSettings();
               }}
             >
@@ -144,6 +172,19 @@ export function Sidebar({
           </div>
         )}
       </div>
+
+      {reply && (
+        <button className="autoreply-pill" onClick={() => onOpenRules("replies", reply.id)}>
+          <Reply />
+          <span className="autoreply-text">
+            <span className="autoreply-title">Risposta automatica attiva</span>
+            <span className="autoreply-sub">
+              {reply.name}
+              {until ? ` · fino al ${shortStamp(until)}` : ""}
+            </span>
+          </span>
+        </button>
+      )}
 
       <button className={`folder chat-entry ${chatActive ? "active" : ""}`} onClick={onOpenChat}>
         <MessagesSquare />

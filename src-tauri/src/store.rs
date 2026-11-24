@@ -193,6 +193,21 @@ pub struct ContactInput {
 }
 
 /// Stato dei flag di un messaggio sul server.
+/// Quello che le regole hanno fatto con un messaggio arrivato.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleLog {
+    pub id: i64,
+    pub at: i64,
+    pub from_name: String,
+    pub from_addr: String,
+    pub subject: String,
+    /// Regole che valevano per il messaggio, e la risposta automatica se è partita.
+    pub rules: Vec<String>,
+    pub done: Vec<String>,
+    pub errors: Vec<String>,
+}
+
 pub struct FlagRow {
     pub uid: u32,
     pub seen: bool,
@@ -265,7 +280,34 @@ CREATE TABLE IF NOT EXISTS companies (
     notes   TEXT NOT NULL DEFAULT '',
     UNIQUE (account, name)
 );
+CREATE TABLE IF NOT EXISTS rule_marks (
+    account     TEXT PRIMARY KEY,
+    uidvalidity INTEGER NOT NULL,
+    uid         INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rule_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    account   TEXT NOT NULL,
+    at        INTEGER NOT NULL,
+    from_name TEXT NOT NULL DEFAULT '',
+    from_addr TEXT NOT NULL DEFAULT '',
+    subject   TEXT NOT NULL DEFAULT '',
+    rules     TEXT NOT NULL DEFAULT '',
+    done      TEXT NOT NULL DEFAULT '',
+    errors    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS rule_log_by_account ON rule_log (account, id DESC);
+CREATE TABLE IF NOT EXISTS auto_replies_sent (
+    account TEXT NOT NULL,
+    reply   TEXT NOT NULL,
+    address TEXT NOT NULL,
+    at      INTEGER NOT NULL,
+    PRIMARY KEY (account, reply, address)
+);
 ";
+
+/// Voci del registro delle regole tenute per ogni casella.
+const RULE_LOG_KEEP: u32 = 300;
 
 const CONTACT_COLUMNS: &str = "id, address, name, company, phone, notes, created";
 
@@ -698,6 +740,19 @@ impl Store {
         Ok(())
     }
 
+    /// Messaggi da leggere di una cartella in archivio: (da chi è nella rubrica
+    /// della casella, da tutti gli altri).
+    pub fn unread_by_contact(&self, account: &str, folder: &str) -> Result<(u32, u32)> {
+        Ok(self.db().query_row(
+            "SELECT COALESCE(SUM(c.address IS NOT NULL), 0), COALESCE(SUM(c.address IS NULL), 0)
+             FROM messages m
+             LEFT JOIN contacts c ON c.account = m.account AND c.address = lower(trim(m.from_addr))
+             WHERE m.account = ?1 AND m.folder = ?2 AND m.seen = 0",
+            params![account, folder],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
     /// Messaggi recenti non ancora scaricati e non troppo grandi, da
     /// scaricare in anticipo per avere l'anteprima e l'apertura immediata.
     pub fn uids_missing_body(&self, account: &str, folder: &str, max_size: u32, limit: u32) -> Result<Vec<u32>> {
@@ -718,9 +773,112 @@ impl Store {
     /// la casella torna (stesso indirizzo, stesso id) ritrova i suoi contatti.
     pub fn drop_account(&self, account: &str) -> Result<()> {
         let db = self.db();
-        for table in ["folders", "messages", "bodies"] {
+        for table in ["folders", "messages", "bodies", "rule_marks", "rule_log", "auto_replies_sent"] {
             db.execute(&format!("DELETE FROM {table} WHERE account = ?1"), [account])?;
         }
+        Ok(())
+    }
+
+    // ---- regole ----
+
+    /// Fin dove le regole hanno già guardato la Posta in arrivo: (uidvalidity, uid).
+    pub fn rule_mark(&self, account: &str) -> Result<Option<(u32, u32)>> {
+        Ok(self
+            .db()
+            .query_row("SELECT uidvalidity, uid FROM rule_marks WHERE account = ?1", [account], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    }
+
+    pub fn set_rule_mark(&self, account: &str, uidvalidity: u32, uid: u32) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO rule_marks (account, uidvalidity, uid) VALUES (?1, ?2, ?3)
+             ON CONFLICT (account) DO UPDATE SET uidvalidity = excluded.uidvalidity, uid = excluded.uid",
+            params![account, uidvalidity, uid],
+        )?;
+        Ok(())
+    }
+
+    /// Messaggi in archivio dopo `after`, dal più vecchio.
+    pub fn uids_after(&self, account: &str, folder: &str, after: u32, limit: u32) -> Result<Vec<u32>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT uid FROM messages WHERE account = ?1 AND folder = ?2 AND uid > ?3 ORDER BY uid LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(params![account, folder, after, limit], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_rule_log(&self, account: &str, entry: &RuleLog) -> Result<()> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO rule_log (account, at, from_name, from_addr, subject, rules, done, errors)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                account,
+                entry.at,
+                entry.from_name,
+                entry.from_addr,
+                entry.subject,
+                entry.rules.join("\n"),
+                entry.done.join("\n"),
+                entry.errors.join("\n"),
+            ],
+        )?;
+        db.execute(
+            "DELETE FROM rule_log WHERE account = ?1 AND id NOT IN
+             (SELECT id FROM rule_log WHERE account = ?1 ORDER BY id DESC LIMIT ?2)",
+            params![account, RULE_LOG_KEEP],
+        )?;
+        Ok(())
+    }
+
+    /// Registro delle regole, dal più recente.
+    pub fn rule_log(&self, account: &str) -> Result<Vec<RuleLog>> {
+        let lines = |s: String| -> Vec<String> { s.lines().map(str::to_string).collect() };
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT id, at, from_name, from_addr, subject, rules, done, errors FROM rule_log
+             WHERE account = ?1 ORDER BY id DESC",
+        )?;
+        let rows = stmt
+            .query_map([account], |r| {
+                Ok(RuleLog {
+                    id: r.get(0)?,
+                    at: r.get(1)?,
+                    from_name: r.get(2)?,
+                    from_addr: r.get(3)?,
+                    subject: r.get(4)?,
+                    rules: lines(r.get(5)?),
+                    done: lines(r.get(6)?),
+                    errors: lines(r.get(7)?),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Quando la risposta automatica `reply` è partita per l'ultima volta verso `address`.
+    pub fn auto_replied_at(&self, account: &str, reply: &str, address: &str) -> Result<Option<i64>> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT at FROM auto_replies_sent WHERE account = ?1 AND reply = ?2 AND address = ?3",
+                params![account, reply, address.to_lowercase()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn note_auto_reply(&self, account: &str, reply: &str, address: &str, at: i64) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO auto_replies_sent (account, reply, address, at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (account, reply, address) DO UPDATE SET at = excluded.at",
+            params![account, reply, address.to_lowercase(), at],
+        )?;
         Ok(())
     }
 
@@ -1081,6 +1239,26 @@ mod tests {
         let list = s.list("a", "INBOX", 10, 0).unwrap();
         assert_eq!(list.iter().map(|m| m.uid).collect::<Vec<_>>(), vec![3, 1]);
         assert!(list[1].seen);
+    }
+
+    #[test]
+    fn unread_split_by_address_book() {
+        let s = Store::in_memory().unwrap();
+        let mut anna = row(1, 10);
+        anna.from_addr = "Anna@Ferri.it".into();
+        let mut letta = row(2, 20);
+        letta.from_addr = "anna@ferri.it".into();
+        letta.seen = true;
+        s.insert_headers("a", "INBOX", &[anna, letta, row(3, 30), row(4, 40)]).unwrap();
+        s.insert_headers("b", "INBOX", &[row(5, 50)]).unwrap();
+        assert_eq!(s.unread_by_contact("a", "INBOX").unwrap(), (0, 3));
+        let contact = ContactInput { address: "anna@ferri.it".into(), ..Default::default() };
+        s.save_contact("a", &contact).unwrap();
+        assert_eq!(s.unread_by_contact("a", "INBOX").unwrap(), (1, 2), "maiuscole nell'indirizzo, letta esclusa");
+        // La rubrica è della casella: lo stesso indirizzo in un'altra casella non conta.
+        s.save_contact("b", &ContactInput { address: "u3@x.it".into(), ..Default::default() }).unwrap();
+        assert_eq!(s.unread_by_contact("a", "INBOX").unwrap(), (1, 2));
+        assert_eq!(s.unread_by_contact("a", "Vuota").unwrap(), (0, 0));
     }
 
     #[test]

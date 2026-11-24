@@ -9,8 +9,12 @@ import {
   CloudUpload,
   Download,
   LoaderCircle,
+  LocateFixed,
+  LocateOff,
   LogIn,
   Mail,
+  MailX,
+  Plus,
   RefreshCw,
   Search,
   Settings,
@@ -46,8 +50,15 @@ interface Props {
   open: boolean;
   status: ClaudeStatus | null;
   onRefresh: () => Promise<ClaudeStatus | null>;
-  /** Oggetto del messaggio aperto, per le proposte rapide. */
+  /** Oggetto del messaggio aperto, se ce n'è uno. */
   openSubject: string | null;
+  /** Claude vede il messaggio aperto (proposte rapide e «questo messaggio»). */
+  focused: boolean;
+  /** Claude segue da sé il messaggio che si apre. */
+  follow: boolean;
+  onFollow: (on: boolean) => void;
+  /** Toglie o rimette il messaggio aperto, solo per quel messaggio. */
+  onFocus: (on: boolean) => void;
   onToast: (text: string, kind?: ToastKind) => void;
   onClose: () => void;
 }
@@ -63,7 +74,18 @@ function planLabel(cli: NonNullable<ClaudeStatus["cli"]>): string {
  * posta con gli strumenti di Postamon. Resta montato anche da chiuso, così
  * una risposta in corso non si perde.
  */
-export function ClaudePanel({ open, status, onRefresh, openSubject, onToast, onClose }: Props) {
+export function ClaudePanel({
+  open,
+  status,
+  onRefresh,
+  openSubject,
+  focused,
+  follow,
+  onFollow,
+  onFocus,
+  onToast,
+  onClose,
+}: Props) {
   const [showSettings, setShowSettings] = useState(false);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [running, setRunning] = useState(false);
@@ -241,7 +263,7 @@ export function ClaudePanel({ open, status, onRefresh, openSubject, onToast, onC
   const cli = status?.cli ?? null;
   const ready = !!status?.enabled && !!cli?.loggedIn;
   const suggestions =
-    openSubject !== null
+    openSubject !== null && focused
       ?["Riassumi questo messaggio", "Prepara una risposta a questo messaggio", "Cosa mi chiede questo messaggio?"]
     : ["Cosa c'è di nuovo nella posta in arrivo?", "Quali messaggi aspettano una mia risposta?", "Che add-on ho?"];
 
@@ -405,12 +427,49 @@ export function ClaudePanel({ open, status, onRefresh, openSubject, onToast, onC
             </div>
           )}
         </div>
-        {openSubject !== null && (
-          <div className="claude-context" title="Claude sa quale messaggio hai aperto">
-            <Mail />
-            <span>{openSubject || "(senza oggetto)"}</span>
-          </div>
-        )}
+        <div className="claude-context">
+          {openSubject !== null && focused && (
+            <>
+              <Mail />
+              <span className="claude-context-subject" title="Claude sa quale messaggio hai aperto">
+                {openSubject || "(senza oggetto)"}
+              </span>
+              <button
+                className="btn btn-ghost icon-btn claude-context-drop"
+                onClick={() => onFocus(false)}
+                title="Togli questo messaggio: Claude non lo vede più"
+                aria-label="Togli questo messaggio da quello che vede Claude"
+              >
+                <X />
+              </button>
+            </>
+          )}
+          {openSubject !== null && !focused && (
+            <>
+              <MailX className="off" />
+              <span className="claude-context-subject off" title="Claude non vede questo messaggio">
+                {openSubject || "(senza oggetto)"}
+              </span>
+              <button className="btn btn-small claude-context-use" onClick={() => onFocus(true)}>
+                <Plus />
+                Includi
+              </button>
+            </>
+          )}
+          <button
+            className="claude-follow"
+            aria-pressed={follow}
+            onClick={() => onFollow(!follow)}
+            title={
+              follow
+                ? "Claude vede da sé il messaggio che apri. Clic per smettere"
+                : "Claude non vede i messaggi che apri. Clic per farglieli vedere da sé"
+            }
+          >
+            {follow ? <LocateFixed /> : <LocateOff />}
+            Segui il messaggio aperto
+          </button>
+        </div>
         <div className="chat-composer">
           <textarea
             ref={input}

@@ -57,6 +57,7 @@ async fn send_sync_open_and_move() {
             }],
             in_reply_to: None,
             references: None,
+            auto: None,
         },
     )
     .unwrap();
@@ -105,6 +106,39 @@ async fn send_sync_open_and_move() {
     imap::sync_folder(&mut c, &store, &acc.id, "Trash").await.unwrap();
     assert!(store.list(&acc.id, "Trash", 500, 0).unwrap().iter().any(|s| s.subject == subject));
 
+    let _ = c.session.logout().await;
+}
+
+/// Le operazioni sul server che usano le regole: presa in carico con la
+/// parola chiave, cartella nuova con lettere accentate, spostamento.
+#[tokio::test]
+async fn rules_claim_create_and_move() {
+    if std::env::var_os("POSTAMON_E2E").is_none() {
+        return;
+    }
+    let acc = account();
+    let subject = format!("Regole e2e {}", std::process::id());
+    let mut c = imap::connect(&acc, PASSWORD).await.unwrap();
+    let raw = format!("From: Indeed <noreply@indeed.com>\r\nTo: marco@localhost\r\nSubject: {subject}\r\n\r\nCandidatura\r\n");
+    imap::append(&mut c, "INBOX", raw.as_bytes(), "()").await.unwrap();
+    let store = Store::in_memory().unwrap();
+    store.replace_folders(&acc.id, &imap::list_folders(&mut c).await.unwrap()).unwrap();
+    imap::sync_folder(&mut c, &store, &acc.id, "INBOX").await.unwrap();
+    let uid = store.list(&acc.id, "INBOX", 500, 0).unwrap().iter().find(|m| m.subject == subject).unwrap().uid;
+
+    assert_eq!(imap::claim(&mut c, "INBOX", &[uid, 999_999], crate::rules::KEYWORD).await.unwrap(), [uid]);
+    let again = imap::claim(&mut c, "INBOX", &[uid], crate::rules::KEYWORD).await.unwrap();
+    eprintln!("parole chiave accettate dal server di prova: {}", again.is_empty());
+
+    let name = imap::create_folder(&mut c, "Attività clienti").await.unwrap();
+    assert_eq!(imap::decode_utf7(name.rsplit(['.', '/']).next().unwrap()), "Attività clienti");
+    assert_eq!(imap::create_folder(&mut c, "Attività clienti").await.unwrap(), name, "già c'è: la stessa");
+    store.replace_folders(&acc.id, &imap::list_folders(&mut c).await.unwrap()).unwrap();
+    assert!(store.folders(&acc.id).unwrap().iter().any(|f| f.name == name && f.display == "Attività clienti"));
+
+    imap::move_to(&mut c, "INBOX", uid, &name).await.unwrap();
+    imap::sync_folder(&mut c, &store, &acc.id, &name).await.unwrap();
+    assert!(store.list(&acc.id, &name, 500, 0).unwrap().iter().any(|m| m.subject == subject));
     let _ = c.session.logout().await;
 }
 

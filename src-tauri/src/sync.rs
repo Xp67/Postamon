@@ -11,7 +11,7 @@ use tauri_plugin_notification::NotificationExt;
 
 use crate::AppState;
 use crate::accounts::Account;
-use crate::{imap, render};
+use crate::{imap, render, rules};
 
 const INTERVAL: Duration = Duration::from_secs(60);
 /// I messaggi più grandi (di solito per gli allegati) si scaricano solo quando si aprono.
@@ -58,6 +58,10 @@ async fn check_inbox(app: &AppHandle, state: &AppState, acc: &Account) {
 async fn check_inbox_inner(app: &AppHandle, state: &AppState, acc: &Account) -> Result<()> {
     let folder = "INBOX";
     let outcome = with_imap!(state, acc, |c| imap::sync_folder(c, &state.store, &acc.id, folder))?;
+    // Prima delle notifiche: un messaggio spostato o segnato come letto da una regola non si annuncia.
+    if let Err(e) = rules::apply_new(app, state, acc).await {
+        eprintln!("regole di {}: {e:#}", acc.email);
+    }
     if !outcome.new_uids.is_empty() {
         notify(app, state, acc, folder, &outcome.new_uids);
     }
