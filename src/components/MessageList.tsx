@@ -13,8 +13,12 @@ interface Props {
   /** Il mittente nella rubrica della casella, se c'è. */
   contactOf: (address: string) => Contact | undefined;
   selectedUid: number | null;
+  /** Messaggio aperto accanto, nella colonna a destra. */
+  besideUid?: number | null;
   loadingOlder: boolean;
   onSelect: (uid: number) => void;
+  /** Doppio clic: per le bozze riapre la finestra di scrittura. */
+  onActivate?: (uid: number) => void;
   onDelete: (uid: number) => void;
   onLoadOlder: () => void;
 }
@@ -26,8 +30,10 @@ export function MessageList({
   showRecipient,
   contactOf,
   selectedUid,
+  besideUid = null,
   loadingOlder,
   onSelect,
+  onActivate,
   onDelete,
   onLoadOlder,
 }: Props) {
@@ -102,7 +108,9 @@ export function MessageList({
             showRecipient={showRecipient}
             contact={showRecipient ? undefined : contactOf(m.fromAddr)}
             selected={m.uid === selectedUid}
+            beside={m.uid === besideUid}
             onClick={() => onSelect(m.uid)}
+            onDoubleClick={onActivate && (() => onActivate(m.uid))}
           />
         ))}
         {page !== null && moreOnServer && !query && (
@@ -123,13 +131,17 @@ function Row({
   showRecipient,
   contact,
   selected,
+  beside,
   onClick,
+  onDoubleClick,
 }: {
   message: Summary;
   showRecipient: boolean;
   contact: Contact | undefined;
   selected: boolean;
+  beside: boolean;
   onClick: () => void;
+  onDoubleClick?: () => void;
 }) {
   const who = showRecipient
     ? `A: ${m.to || "(nessuno)"}`
@@ -137,7 +149,12 @@ function Row({
       ? contactLabel(contact)
       : senderLabel(m.fromName, m.fromAddr);
   return (
-    <div className={`row ${m.seen ? "" : "unread"} ${selected ? "selected" : ""}`} onClick={onClick}>
+    <div
+      className={`row ${m.seen ? "" : "unread"} ${selected ? "selected" : ""} ${beside ? "beside" : ""}`}
+      onClick={onClick}
+      onDoubleClick={onDoubleClick}
+      title={beside ? "Aperto accanto" : undefined}
+    >
       {contact && <span className="contact-mark" role="img" aria-label="In rubrica" title="In rubrica" />}
       <span className="dot" />
       <span className="row-from" title={m.fromAddr}>

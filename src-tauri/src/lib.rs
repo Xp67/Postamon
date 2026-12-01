@@ -9,6 +9,8 @@
 //! - `render`: lettura MIME e preparazione dell'HTML da mostrare, ripulito.
 //! - `sync`: controllo periodico della posta in arrivo e notifiche.
 //! - `rules`: regole della posta in arrivo e risposte automatiche.
+//! - `jev`: domande a Jev di TypeSafe AI sulla posta in arrivo (smistamento).
+//! - `todos`: i da fare della casella, a mano, dal messaggio aperto o da Jev.
 //! - `craft`: anteprima degli allegati con le app ArtCraft e loro installazione.
 //! - `interno`: chat interna con il server Postamon interno.
 //! - `update`: aggiornamenti automatici dal server interno.
@@ -54,6 +56,7 @@ mod commands;
 mod craft;
 mod imap;
 mod interno;
+mod jev;
 mod mailto;
 mod outlook;
 mod render;
@@ -63,12 +66,14 @@ mod signatures;
 mod smtp;
 mod store;
 mod sync;
+mod todos;
 mod update;
 
 pub struct AppState {
     pub accounts: accounts::Accounts,
     pub signatures: signatures::Signatures,
     pub rules: rules::Rules,
+    pub jev: jev::Jev,
     pub store: store::Store,
     pub imap: imap::Pool,
     pub craft: craft::Craft,
@@ -152,6 +157,7 @@ pub fn run() {
                 accounts,
                 signatures,
                 rules: rules::Rules::load(dir.join("rules.json"))?,
+                jev: jev::Jev::load(dir.join("jev.json"))?,
                 store: store::Store::open(&dir.join("posta.sqlite"))?,
                 imap: imap::Pool::default(),
                 craft: craft::Craft::start(dir.join("craft"))?,
@@ -223,10 +229,28 @@ pub fn run() {
             commands::rules_log,
             commands::rule_apply_existing,
             commands::outlook_rules,
+            jev::commands::jev_get,
+            jev::commands::jev_save,
+            jev::commands::jev_log,
+            jev::commands::jev_log_clear,
+            jev::commands::jev_try,
+            jev::commands::jev_apply,
+            jev::commands::jev_key_status,
+            jev::commands::jev_key_save,
+            jev::commands::jev_key_delete,
+            jev::commands::jev_key_test,
+            todos::todos_list,
+            todos::todos_count,
+            todos::todo_save,
+            todos::todo_delete,
+            todos::todo_from_message,
+            todos::todo_locate,
             commands::folder_create,
             commands::files_info,
             commands::compose_from,
             commands::message_send,
+            commands::draft_save,
+            commands::draft_open,
             commands::craft_status,
             commands::craft_install,
             commands::attachment_preview,

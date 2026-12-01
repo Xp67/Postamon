@@ -27,9 +27,12 @@ import {
   type Mailto,
   type MailUpdated,
   type MessagePage,
+  type MsgRef,
   type Opened,
   type SendReport,
+  type Summary,
   type SyncError,
+  type TodoCount,
   type UpdateInfo,
   type WebProgress,
 } from "./api";
@@ -55,7 +58,10 @@ import { Help } from "./components/Help";
 import { MessageList } from "./components/MessageList";
 import { Rail } from "./components/Rail";
 import { Reader } from "./components/Reader";
+import { JevView } from "./components/JevView";
+import { TodoView } from "./components/TodoView";
 import { RulesDialog, type RulesOpen } from "./components/RulesDialog";
+import { SideSheet } from "./components/SideSheet";
 import { SignaturesDialog } from "./components/SignaturesDialog";
 import { Sidebar } from "./components/Sidebar";
 import { Viewer, type ViewerState } from "./components/Viewer";
@@ -83,9 +89,16 @@ function claudeFollows(): boolean {
 }
 
 type Current = { accountId: string; folder: string };
+/** Un messaggio preciso: casella, cartella e uid. */
+type MessageKey = { accountId: string; folder: string; uid: number };
+/** Messaggio tenuto aperto nella colonna accanto. */
+type Side = MessageKey & { opened: Opened | null; summary: Summary | null; loading: boolean; error: string };
 type ToastKind = "info" | "warn" | "error";
+
+const sameMessage = (a: MessageKey | null | undefined, b: MessageKey | null | undefined) =>
+  !!a && !!b && a.accountId === b.accountId && a.folder === b.folder && a.uid === b.uid;
 /** Cosa mostra lo spazio di lavoro: la posta, la chat, la rubrica o la vista di un add-on. */
-type View = "mail" | "chat" | "contacts" | `addon:${string}`;
+type View = "mail" | "chat" | "contacts" | "jev" | "todo" | `addon:${string}`;
 
 export default function App() {
   const [accounts, setAccounts] = useState<Account[] | null>(null);
@@ -96,6 +109,9 @@ export default function App() {
   const [opened, setOpened] = useState<Opened | null>(null);
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState("");
+  // Secondo messaggio, aperto accanto a quello che si legge.
+  const [side, setSide] = useState<Side | null>(null);
+  const sideKey = useRef<MessageKey | null>(null);
   const [syncing, setSyncing] = useState<Record<string, boolean>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [lastSync, setLastSync] = useState<Date | null>(null);
@@ -253,12 +269,22 @@ export default function App() {
     return map;
   }, [books, current?.accountId]);
   const contactOf = useCallback((address: string) => bookIndex.get(address.toLowerCase()), [bookIndex]);
+  // Il messaggio accanto può essere di un'altra casella: si guarda la sua rubrica.
+  const contactIn = useCallback(
+    (accountId: string, address: string) =>
+      accountId === current?.accountId
+        ? contactOf(address)
+        : (books[accountId] ?? []).find((c) => c.address === address.toLowerCase()),
+    [books, contactOf, current?.accountId],
+  );
   // Aziende già in rubrica, proposte nel campo "Azienda" della finestrella.
-  const companyNames = useMemo(() => {
-    const id = current?.accountId ?? "";
-    const { companies: all } = companyIndex(books[id] ?? [], companies[id] ?? []);
-    return [...all.values()].map((c) => c.name).sort((a, b) => a.localeCompare(b, "it"));
-  }, [books, companies, current?.accountId]);
+  const companyNamesOf = useCallback(
+    (id: string) => {
+      const { companies: all } = companyIndex(books[id] ?? [], companies[id] ?? []);
+      return [...all.values()].map((c) => c.name).sort((a, b) => a.localeCompare(b, "it"));
+    },
+    [books, companies],
+  );
 
   const loadMessages = useCallback(async (accountId: string, folder: string) => {
     const result = await api.messages(accountId, folder, limitRef.current);
@@ -478,6 +504,56 @@ export default function App() {
     [loadFolders],
   );
 
+  // ---- messaggio accanto ----
+
+  const openSide = useCallback(
+    async (key: MessageKey, allowRemote = false) => {
+      sideKey.current = key;
+      setSide((s) => {
+        const same = sameMessage(s, key);
+        return { ...key, opened: same && allowRemote ? s!.opened : null, summary: same ? s!.summary : null, loading: true, error: "" };
+      });
+      try {
+        const result = await api.open(key.accountId, key.folder, key.uid, allowRemote);
+        if (!sameMessage(sideKey.current, key)) return;
+        setSide((s) =>
+          s && sameMessage(s, key)
+            ? { ...s, opened: result, loading: false, summary: s.summary && { ...s.summary, seen: true } }
+            : s,
+        );
+        void loadFolders(key.accountId);
+      } catch (e) {
+        if (!sameMessage(sideKey.current, key)) return;
+        setSide((s) => (s && sameMessage(s, key) ? { ...s, loading: false, error: errorText(e) } : s));
+      }
+    },
+    [loadFolders],
+  );
+
+  const closeSide = useCallback(() => {
+    sideKey.current = null;
+    setSide(null);
+  }, []);
+
+  /** Cambia un messaggio nell'elenco aperto e nella colonna accanto. */
+  const patchMessage = useCallback((key: MessageKey, patch: Partial<Summary>) => {
+    const cur = currentRef.current;
+    if (cur && cur.accountId === key.accountId && cur.folder === key.folder) {
+      setPage((p) => p && { ...p, items: p.items.map((m) => (m.uid === key.uid ? { ...m, ...patch } : m)) });
+    }
+    setSide((s) => (s && s.summary && sameMessage(s, key) ? { ...s, summary: { ...s.summary, ...patch } } : s));
+  }, []);
+
+  // L'elenco ricaricato porta lo stato aggiornato (letto, contrassegno,
+  // risposto) anche del messaggio accanto, se è della stessa cartella.
+  useEffect(() => {
+    const key = sideKey.current;
+    const cur = currentRef.current;
+    if (!key || !cur || key.accountId !== cur.accountId || key.folder !== cur.folder) return;
+    const fresh = page?.items.find((m) => m.uid === key.uid);
+    if (fresh) setSide((s) => (s && sameMessage(s, key) && s.summary !== fresh ? { ...s, summary: fresh } : s));
+  }, [page]);
+
   const newMessage = useCallback(
     (fields: Partial<Mailto> & { attachments?: string[] } = {}) => {
       if (!accounts?.length) return;
@@ -617,6 +693,36 @@ export default function App() {
       .catch(() => {});
   }, [current, view, selectedUid, composeOpen, claudeFocus]);
 
+  // Da fare: quanti sono aperti, per il numero nella barra laterale.
+  const [todoCounts, setTodoCounts] = useState<Record<string, TodoCount>>({});
+  const refreshTodoCount = useCallback((accountId: string) => {
+    void api
+      .todosCount(accountId)
+      .then((c) => setTodoCounts((prev) => ({ ...prev, [accountId]: c })))
+      .catch(() => {});
+  }, []);
+  const workspaceId = current?.accountId ?? accounts?.[0]?.id ?? null;
+  useEffect(() => {
+    if (!workspaceId) return;
+    refreshTodoCount(workspaceId);
+    // Le scadenze di oggi cambiano anche a finestra aperta.
+    const timer = window.setInterval(() => refreshTodoCount(workspaceId), 10 * 60_000);
+    return () => window.clearInterval(timer);
+  }, [workspaceId, refreshTodoCount]);
+  useEffect(() => {
+    const unlisten = listen<{ accountId: string }>("todos-changed", ({ payload }) => refreshTodoCount(payload.accountId));
+    return () => void unlisten.then((f) => f());
+  }, [refreshTodoCount]);
+
+  const addTodo = async (key: MessageKey) => {
+    try {
+      const t = await api.todoFromMessage(key.accountId, key.folder, key.uid);
+      showToast(`Nei da fare: «${t.title}»`);
+    } catch (e) {
+      showToast(errorText(e), "error");
+    }
+  };
+
   const followOpenMessage = (on: boolean) => {
     setClaudeFollow(on);
     setClaudeOverride(null);
@@ -705,65 +811,86 @@ export default function App() {
     setCompose({ ...data, bcc: "", body: body.trimEnd() });
   };
 
-  const openAddonButton = (entry: AddonEntry) => {
-    const cur = currentRef.current;
-    if (!cur || selectedUid === null) return;
-    setAddonPanel({ entry, message: { accountId: cur.accountId, folder: cur.folder, uid: selectedUid } });
+  const openAddonButton = (entry: AddonEntry, key: MessageKey) => {
+    setAddonPanel({ entry, message: key });
   };
 
   const selected = page?.items.find((m) => m.uid === selectedUid) ?? null;
 
-  const reply = async (mode: "reply" | "replyAll" | "forward") => {
-    const cur = currentRef.current;
-    if (!cur || selectedUid === null) return;
+  // I comandi sul messaggio valgono per quello letto e per quello accanto:
+  // ricevono il messaggio su cui agire.
+
+  const reply = async (key: MessageKey, mode: "reply" | "replyAll" | "forward") => {
     try {
-      const data = await api.composeFrom(cur.accountId, cur.folder, selectedUid, mode);
+      const data = await api.composeFrom(key.accountId, key.folder, key.uid, mode);
       setCompose({ ...data, bcc: "" });
     } catch (e) {
       showToast(errorText(e), "error");
     }
   };
 
-  const toggleSeen = async () => {
-    const cur = currentRef.current;
-    if (!cur || !selected) return;
-    const seen = !selected.seen;
+  /** Riapre una bozza nella finestra di scrittura. */
+  const continueDraft = async (key: MessageKey) => {
+    if (compose) {
+      showToast("C'è già un messaggio in scrittura: chiudilo prima", "warn");
+      return;
+    }
     try {
-      await api.setSeen(cur.accountId, cur.folder, selected.uid, seen);
-      setPage((p) => p && { ...p, items: p.items.map((m) => (m.uid === selected.uid ? { ...m, seen } : m)) });
-      void loadFolders(cur.accountId);
+      setCompose(await api.openDraft(key.accountId, key.folder, key.uid));
     } catch (e) {
       showToast(errorText(e), "error");
     }
   };
 
-  const toggleFlag = async () => {
-    const cur = currentRef.current;
-    if (!cur || !selected) return;
-    const flagged = !selected.flagged;
+  const toggleSeen = async (key: MessageKey, summary: Summary | null) => {
+    if (!summary) return;
+    const seen = !summary.seen;
     try {
-      await api.setFlagged(cur.accountId, cur.folder, selected.uid, flagged);
-      setPage((p) => p && { ...p, items: p.items.map((m) => (m.uid === selected.uid ? { ...m, flagged } : m)) });
+      await api.setSeen(key.accountId, key.folder, key.uid, seen);
+      patchMessage(key, { seen });
+      void loadFolders(key.accountId);
     } catch (e) {
       showToast(errorText(e), "error");
     }
   };
 
-  const deleteMessage = async (uid: number) => {
-    const cur = currentRef.current;
-    if (!cur || !page) return;
-    const idx = page.items.findIndex((m) => m.uid === uid);
-    const next = page.items[idx + 1] ?? page.items[idx - 1] ?? null;
+  const toggleFlag = async (key: MessageKey, summary: Summary | null) => {
+    if (!summary) return;
+    const flagged = !summary.flagged;
     try {
-      await api.remove(cur.accountId, cur.folder, uid);
-      setPage((p) => p && { ...p, items: p.items.filter((m) => m.uid !== uid), cached: p.cached - 1, total: Math.max(0, p.total - 1) });
-      void loadFolders(cur.accountId);
-      if (next) void openMessage(next.uid);
-      else {
-        selectedRef.current = null;
-        setSelectedUid(null);
-        setOpened(null);
-      }
+      await api.setFlagged(key.accountId, key.folder, key.uid, flagged);
+      patchMessage(key, { flagged });
+    } catch (e) {
+      showToast(errorText(e), "error");
+    }
+  };
+
+  /** Toglie dall'elenco aperto un messaggio sparito; se era quello letto passa al seguente. */
+  const dropFromList = (key: MessageKey) => {
+    const cur = currentRef.current;
+    if (!cur || cur.accountId !== key.accountId || cur.folder !== key.folder) return;
+    const items = page?.items ?? [];
+    const idx = items.findIndex((m) => m.uid === key.uid);
+    setPage((p) => {
+      if (!p || !p.items.some((m) => m.uid === key.uid)) return p;
+      return { ...p, items: p.items.filter((m) => m.uid !== key.uid), cached: p.cached - 1, total: Math.max(0, p.total - 1) };
+    });
+    if (selectedRef.current !== key.uid) return;
+    const next = idx >= 0 ? (items[idx + 1] ?? items[idx - 1] ?? null) : null;
+    if (next) void openMessage(next.uid);
+    else {
+      selectedRef.current = null;
+      setSelectedUid(null);
+      setOpened(null);
+    }
+  };
+
+  const deleteMessage = async (key: MessageKey) => {
+    try {
+      await api.remove(key.accountId, key.folder, key.uid);
+      dropFromList(key);
+      if (sameMessage(sideKey.current, key)) closeSide();
+      void loadFolders(key.accountId);
     } catch (e) {
       showToast(errorText(e), "error");
     }
@@ -784,23 +911,21 @@ export default function App() {
     }
   };
 
-  const showImages = async (always: boolean) => {
-    if (selectedUid === null || !opened) return;
-    if (always && opened.fromAddr) {
+  const showImages = async (message: Opened | null, always: boolean, reopen: () => Promise<void>) => {
+    if (!message) return;
+    if (always && message.fromAddr) {
       try {
-        await api.trustSender(opened.fromAddr);
+        await api.trustSender(message.fromAddr);
       } catch (e) {
         showToast(errorText(e), "error");
       }
     }
-    await openMessage(selectedUid, true);
+    await reopen();
   };
 
-  const openAttachment = async (a: Attachment) => {
-    const cur = currentRef.current;
-    if (!cur || selectedUid === null) return;
+  const openAttachment = async (key: MessageKey, a: Attachment) => {
     try {
-      await api.openAttachment(cur.accountId, cur.folder, selectedUid, a.index);
+      await api.openAttachment(key.accountId, key.folder, key.uid, a.index);
     } catch (e) {
       showToast(errorText(e), "warn");
     }
@@ -808,10 +933,8 @@ export default function App() {
 
   // Allegato aperto dentro Postamon con l'app ArtCraft adatta; i tipi che
   // nessuna app ArtCraft apre vanno al programma predefinito di Windows.
-  const previewAttachment = async (a: Attachment) => {
-    const cur = currentRef.current;
-    if (!cur || selectedUid === null) return;
-    const source = { accountId: cur.accountId, folder: cur.folder, uid: selectedUid };
+  const previewAttachment = async (key: MessageKey, a: Attachment) => {
+    const source = { ...key };
     viewerSource.current = source;
     setViewer({ attachment: a, preview: null, progress: null, error: "" });
     try {
@@ -823,7 +946,7 @@ export default function App() {
       if (!preview) {
         viewerSource.current = null;
         setViewer(null);
-        await openAttachment(a);
+        await openAttachment(source, a);
         return;
       }
       setViewer((v) => v && { ...v, preview });
@@ -850,9 +973,7 @@ export default function App() {
     }
   };
 
-  const saveAttachment = async (a: Attachment) => {
-    const cur = currentRef.current;
-    if (!cur || selectedUid === null) return;
+  const saveAttachment = async (key: MessageKey, a: Attachment) => {
     let defaultPath = a.name;
     try {
       defaultPath = await join(await downloadDir(), a.name);
@@ -862,17 +983,14 @@ export default function App() {
     const path = await save({ title: "Salva allegato", defaultPath });
     if (!path) return;
     try {
-      await api.saveAttachment(cur.accountId, cur.folder, selectedUid, a.index, path);
+      await api.saveAttachment(key.accountId, key.folder, key.uid, a.index, path);
       showToast(`Salvato: ${a.name}`);
     } catch (e) {
       showToast(errorText(e), "error");
     }
   };
 
-  const saveAllAttachments = async () => {
-    const cur = currentRef.current;
-    if (!cur || selectedUid === null) return;
-    const uid = selectedUid;
+  const saveAllAttachments = async (key: MessageKey) => {
     let defaultPath: string | undefined;
     try {
       defaultPath = await downloadDir();
@@ -882,7 +1000,7 @@ export default function App() {
     const dir = await openDialog({ title: "Scarica tutti gli allegati in…", directory: true, defaultPath });
     if (typeof dir !== "string") return;
     try {
-      const count = await api.saveAllAttachments(cur.accountId, cur.folder, uid, dir);
+      const count = await api.saveAllAttachments(key.accountId, key.folder, key.uid, dir);
       const where = dir.split(/[\\/]/).filter(Boolean).pop() ?? dir;
       showToast(`Salvati ${count} allegati in ${where}`);
     } catch (e) {
@@ -890,12 +1008,54 @@ export default function App() {
     }
   };
 
-  const onSent = (report: SendReport) => {
+  /** Il messaggio letto passa nella colonna accanto: dall'elenco se ne sceglie un altro. */
+  const pinMain = () => {
+    const cur = currentRef.current;
+    if (!cur || selectedUid === null) return;
+    const key = { accountId: cur.accountId, folder: cur.folder, uid: selectedUid };
+    if (opened) {
+      sideKey.current = key;
+      setSide({ ...key, opened, summary: selected, loading: false, error: "" });
+    } else {
+      void openSide(key);
+    }
+    selectedRef.current = null;
+    setSelectedUid(null);
+    setOpened(null);
+    setOpening(false);
+    setOpenError("");
+  };
+
+  // Bozza partita o sostituita da una più nuova: chi la mostrava passa alla
+  // nuova versione, o la lascia se è partita.
+  const replaceDraft = (accountId: string, previous: MsgRef, next: MsgRef | null) => {
+    const old = { accountId, ...previous };
+    const cur = currentRef.current;
+    const shown =
+      !!cur && cur.accountId === accountId && cur.folder === previous.folder && selectedRef.current === previous.uid;
+    if (sameMessage(sideKey.current, old)) {
+      if (next) void openSide({ accountId, ...next });
+      else closeSide();
+    }
+    if (shown && next && next.folder === previous.folder) void openMessage(next.uid);
+    else if (shown) dropFromList(old);
+  };
+
+  const onDraftSaved = (accountId: string, saved: MsgRef | null, previous: MsgRef | null, closing: boolean) => {
+    if (previous) replaceDraft(accountId, previous, saved);
+    if (!saved) {
+      showToast("Salvato in Bozze, ma Postamon non lo ritrova: salvandolo di nuovo può restarne una copia in più", "warn");
+    } else if (closing) showToast("Salvato in Bozze");
+    void loadFolders(accountId);
+  };
+
+  const onSent = (report: SendReport, draft: MsgRef | null) => {
+    const accountId = compose?.accountId ?? currentRef.current?.accountId;
     setCompose(null);
     if (report.warning) showToast(report.warning, "warn");
     else showToast("Messaggio inviato");
-    const cur = currentRef.current;
-    if (cur) void loadFolders(cur.accountId);
+    if (draft && accountId) replaceDraft(accountId, draft, null);
+    if (accountId) void loadFolders(accountId);
   };
 
   const onAccountAdded = async (account: Account) => {
@@ -930,6 +1090,7 @@ export default function App() {
         return next;
       });
       delete places.current[account.id];
+      if (sideKey.current?.accountId === account.id) closeSide();
       if (currentRef.current?.accountId === account.id) {
         if (list.length) {
           setView("mail");
@@ -971,6 +1132,84 @@ export default function App() {
       (folders[a.id]?.find((f) => f.role === "inbox")?.unseen ?? 0) + (chatUnread[a.id] ?? 0),
     ]),
   );
+
+  const mainKey: MessageKey | null =
+    current && selectedUid !== null ? { accountId: current.accountId, folder: current.folder, uid: selectedUid } : null;
+  const roleOf = (key: MessageKey) => folders[key.accountId]?.find((f) => f.name === key.folder)?.role ?? null;
+  // Colonna accanto solo nella posta: rubrica, chat e add-on la nascondono senza chiuderla.
+  const sideShown = side !== null && view === "mail";
+  const sideWhere = side
+    ? [
+        folders[side.accountId]?.find((f) => f.name === side.folder)?.display ?? side.folder,
+        side.accountId !== currentAccount.id ? accounts.find((a) => a.id === side.accountId)?.email : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
+
+  /** Lettore del messaggio `key`: quello scelto nell'elenco o quello accanto. */
+  const readerFor = (
+    key: MessageKey | null,
+    message: Opened | null,
+    summary: Summary | null,
+    loading: boolean,
+    error: string,
+    place: "main" | "side",
+  ) => {
+    const account = accounts.find((a) => a.id === key?.accountId) ?? currentAccount;
+    const fromOther = !!message?.fromAddr && message.fromAddr.toLowerCase() !== account.email.toLowerCase();
+    const reopen = async () => {
+      if (!key) return;
+      if (place === "main") await openMessage(key.uid, true);
+      else await openSide(key, true);
+    };
+    return (
+      <Reader
+        opened={message}
+        summary={summary}
+        loading={loading}
+        error={error}
+        emptyText={place === "main" && sideShown ? "Scegli dall'elenco il messaggio da mettere accanto" : undefined}
+        onReply={(mode) => key && void reply(key, mode)}
+        onEditDraft={key && roleOf(key) === "drafts" ? () => void continueDraft(key) : undefined}
+        onPin={place === "main" ? pinMain : undefined}
+        onToggleSeen={() => key && void toggleSeen(key, summary)}
+        onToggleFlag={() => key && void toggleFlag(key, summary)}
+        onDelete={() => key && void deleteMessage(key)}
+        onShowImages={(always) => void showImages(message, always, reopen)}
+        onOpenAttachment={(a) => key && void previewAttachment(key, a)}
+        onSaveAttachment={(a) => key && void saveAttachment(key, a)}
+        onSaveAllAttachments={async () => {
+          if (key) await saveAllAttachments(key);
+        }}
+        onLink={(url) => void openUrl(url)}
+        onMailto={(link) => void api.mailtoParse(link).then((m) => m && newMessage(m))}
+        addonButtons={addonButtons}
+        onAddonButton={(entry) => key && openAddonButton(entry, key)}
+        contact={message ? (contactIn(account.id, message.fromAddr) ?? null) : null}
+        canAddContact={fromOther}
+        onSaveContact={(input) => saveContact(account.id, input)}
+        suggestCompany={(address) => api.companyFor(account.id, address)}
+        companyNames={companyNamesOf(account.id)}
+        onShowContact={(c) => {
+          if (account.id !== currentAccount.id) switchWorkspace(account.id);
+          setContactSel(c.id);
+          setView("contacts");
+        }}
+        onAddTodo={key && message ? () => void addTodo(key) : undefined}
+        onCreateRule={
+          message && fromOther
+            ? () =>
+                setRulesOpen({
+                  accountId: account.id,
+                  tab: "rules",
+                  ruleFrom: { name: message.fromName, address: message.fromAddr },
+                })
+            : undefined
+        }
+      />
+    );
+  };
 
   return (
     <div className="app">
@@ -1019,7 +1258,7 @@ export default function App() {
         </button>
       </header>
 
-      <div className={`workspace ${claudeOpen ? "with-claude" : ""}`}>
+      <div className={`workspace ${claudeOpen ? "with-claude" : ""} ${sideShown ? "with-side" : ""}`}>
         <Sidebar
           account={currentAccount}
           folders={workspaceFolders}
@@ -1040,6 +1279,11 @@ export default function App() {
           onOpenChat={() => setView("chat")}
           contactsActive={view === "contacts"}
           onOpenContacts={() => setView("contacts")}
+          jevActive={view === "jev"}
+          onOpenJev={() => setView("jev")}
+          todoActive={view === "todo"}
+          todoCount={todoCounts[currentAccount.id]}
+          onOpenTodo={() => setView("todo")}
           addonViews={addonViews}
           activeAddon={addonView?.key ?? null}
           onOpenAddon={(key) => setView(`addon:${key}`)}
@@ -1057,6 +1301,25 @@ export default function App() {
             onSaveCompany={(input) => saveCompany(currentAccount.id, input)}
             onImport={(list) => importContacts(currentAccount.id, list)}
             onWrite={(to) => newMessage({ to })}
+          />
+        ) : view === "todo" ? (
+          <TodoView
+            key={currentAccount.id}
+            account={currentAccount}
+            onOpenMessage={(folder, uid) => {
+              setView("mail");
+              selectFolder(currentAccount.id, folder);
+              void openMessage(uid);
+            }}
+            onToast={showToast}
+          />
+        ) : view === "jev" ? (
+          <JevView
+            key={currentAccount.id}
+            account={currentAccount}
+            folders={workspaceFolders}
+            onFolders={(list) => setFolders((prev) => ({ ...prev, [currentAccount.id]: list }))}
+            onToast={showToast}
           />
         ) : view === "chat" ? (
           <ChatView
@@ -1103,53 +1366,28 @@ export default function App() {
             showRecipient={showRecipient}
             contactOf={contactOf}
             selectedUid={selectedUid}
+            besideUid={
+              side && side.accountId === currentAccount.id && side.folder === current?.folder ? side.uid : null
+            }
             loadingOlder={loadingOlder}
             onSelect={(uid) => void openMessage(uid)}
-            onDelete={(uid) => void deleteMessage(uid)}
+            onActivate={
+              currentFolder?.role === "drafts"
+                ? (uid) => void continueDraft({ accountId: currentAccount.id, folder: currentFolder.name, uid })
+                : undefined
+            }
+            onDelete={(uid) => current && void deleteMessage({ ...current, uid })}
             onLoadOlder={() => void loadOlder()}
           />
         </section>
         <section className="sheet">
-          <Reader
-            opened={opened}
-            summary={selected}
-            loading={opening}
-            error={openError}
-            onReply={(mode) => void reply(mode)}
-            onToggleSeen={() => void toggleSeen()}
-            onToggleFlag={() => void toggleFlag()}
-            onDelete={() => selectedUid !== null && void deleteMessage(selectedUid)}
-            onShowImages={(always) => void showImages(always)}
-            onOpenAttachment={(a) => void previewAttachment(a)}
-            onSaveAttachment={(a) => void saveAttachment(a)}
-            onSaveAllAttachments={saveAllAttachments}
-            onLink={(url) => void openUrl(url)}
-            onMailto={(link) => void api.mailtoParse(link).then((m) => m && newMessage(m))}
-            addonButtons={addonButtons}
-            onAddonButton={openAddonButton}
-            contact={opened ? (contactOf(opened.fromAddr) ?? null) : null}
-            canAddContact={
-              !!opened?.fromAddr && opened.fromAddr.toLowerCase() !== currentAccount.email.toLowerCase()
-            }
-            onSaveContact={(input) => saveContact(currentAccount.id, input)}
-            suggestCompany={(address) => api.companyFor(currentAccount.id, address)}
-            companyNames={companyNames}
-            onShowContact={(c) => {
-              setContactSel(c.id);
-              setView("contacts");
-            }}
-            onCreateRule={
-              opened?.fromAddr && opened.fromAddr.toLowerCase() !== currentAccount.email.toLowerCase()
-                ? () =>
-                    setRulesOpen({
-                      accountId: currentAccount.id,
-                      tab: "rules",
-                      ruleFrom: { name: opened.fromName, address: opened.fromAddr },
-                    })
-                : undefined
-            }
-          />
+          {readerFor(mainKey, opened, selected, opening, openError, "main")}
         </section>
+        {sideShown && side && (
+          <SideSheet where={sideWhere} onClose={closeSide}>
+            {readerFor(side, side.opened, side.summary, side.loading, side.error, "side")}
+          </SideSheet>
+        )}
           </>
         )}
         {claudeMounted && (
@@ -1210,6 +1448,7 @@ export default function App() {
           initial={compose}
           onClose={() => setCompose(null)}
           onSent={onSent}
+          onDraftSaved={(saved, previous, closing) => onDraftSaved(compose.accountId, saved, previous, closing)}
         />
       )}
 
@@ -1218,9 +1457,9 @@ export default function App() {
           state={viewer}
           craftMissing={(craftStatus?.missing.length ?? 0) > 0}
           onClose={closeViewer}
-          onSave={() => void saveAttachment(viewer.attachment)}
+          onSave={() => viewerSource.current && void saveAttachment(viewerSource.current, viewer.attachment)}
           onOpenNative={() => void openViewerNative()}
-          onOpenSystem={() => void openAttachment(viewer.attachment)}
+          onOpenSystem={() => viewerSource.current && void openAttachment(viewerSource.current, viewer.attachment)}
           onInstallCraft={() => setCraftSetup(true)}
         />
       )}

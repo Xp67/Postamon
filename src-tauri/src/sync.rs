@@ -58,12 +58,14 @@ async fn check_inbox(app: &AppHandle, state: &AppState, acc: &Account) {
 async fn check_inbox_inner(app: &AppHandle, state: &AppState, acc: &Account) -> Result<()> {
     let folder = "INBOX";
     let outcome = with_imap!(state, acc, |c| imap::sync_folder(c, &state.store, &acc.id, folder))?;
-    // Prima delle notifiche: un messaggio spostato o segnato come letto da una regola non si annuncia.
-    if let Err(e) = rules::apply_new(app, state, acc).await {
+    // Prima delle notifiche: un messaggio spostato o segnato come letto da una
+    // regola non si annuncia; uno spostato da Jev e ancora da leggere sì.
+    let moved = rules::apply_new(app, state, acc).await.unwrap_or_else(|e| {
         eprintln!("regole di {}: {e:#}", acc.email);
-    }
-    if !outcome.new_uids.is_empty() {
-        notify(app, state, acc, folder, &outcome.new_uids);
+        Vec::new()
+    });
+    if !outcome.new_uids.is_empty() || !moved.is_empty() {
+        notify(app, state, acc, folder, &outcome.new_uids, &moved);
     }
     if outcome.changed {
         emit_updated(app, &acc.id, folder);
@@ -93,17 +95,21 @@ pub async fn prefetch(state: &AppState, acc: &Account, folder: &str) -> Result<u
     Ok(bodies.len())
 }
 
-fn notify(app: &AppHandle, state: &AppState, acc: &Account, folder: &str, uids: &[u32]) {
-    let Ok(list) = state.store.summaries(&acc.id, folder, uids) else {
-        return;
-    };
-    let unseen: Vec<_> = list.into_iter().filter(|m| !m.seen).collect();
+fn notify(app: &AppHandle, state: &AppState, acc: &Account, folder: &str, uids: &[u32], moved: &[rules::Moved]) {
+    let subject = |s: &str| if s.is_empty() { "(senza oggetto)".to_string() } else { s.to_string() };
+    // (mittente, oggetto) di ogni messaggio nuovo da leggere.
+    let mut unseen: Vec<(String, String)> = state
+        .store
+        .summaries(&acc.id, folder, uids)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| !m.seen)
+        .map(|m| (if m.from_name.is_empty() { m.from_addr } else { m.from_name }, subject(&m.subject)))
+        .collect();
+    unseen.extend(moved.iter().map(|m| (m.from.clone(), format!("{} · in «{}»", subject(&m.subject), m.folder))));
     let (title, body) = match unseen.as_slice() {
         [] => return,
-        [m] => (
-            if m.from_name.is_empty() { m.from_addr.clone() } else { m.from_name.clone() },
-            if m.subject.is_empty() { "(senza oggetto)".to_string() } else { m.subject.clone() },
-        ),
+        [(from, subject)] => (from.clone(), subject.clone()),
         many => (format!("{} nuovi messaggi", many.len()), acc.email.clone()),
     };
     let _ = app.notification().builder().title(title).body(body).show();

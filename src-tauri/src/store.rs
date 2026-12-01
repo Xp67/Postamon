@@ -304,10 +304,159 @@ CREATE TABLE IF NOT EXISTS auto_replies_sent (
     at      INTEGER NOT NULL,
     PRIMARY KEY (account, reply, address)
 );
+CREATE TABLE IF NOT EXISTS jev_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    account   TEXT NOT NULL,
+    at        INTEGER NOT NULL,
+    folder    TEXT NOT NULL DEFAULT '',
+    uid       INTEGER NOT NULL DEFAULT 0,
+    from_name TEXT NOT NULL DEFAULT '',
+    from_addr TEXT NOT NULL DEFAULT '',
+    subject   TEXT NOT NULL DEFAULT '',
+    status    TEXT NOT NULL DEFAULT 'live',
+    outcomes  TEXT NOT NULL DEFAULT '[]',
+    actions   TEXT NOT NULL DEFAULT '{}',
+    done      TEXT NOT NULL DEFAULT '',
+    errors    TEXT NOT NULL DEFAULT '',
+    model     TEXT NOT NULL DEFAULT '',
+    tokens    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS jev_log_by_account ON jev_log (account, id DESC);
+CREATE TABLE IF NOT EXISTS jev_asked (
+    account     TEXT NOT NULL,
+    uidvalidity INTEGER NOT NULL,
+    uid         INTEGER NOT NULL,
+    PRIMARY KEY (account, uidvalidity, uid)
+);
+CREATE TABLE IF NOT EXISTS todos (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    account    TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    notes      TEXT NOT NULL DEFAULT '',
+    due        TEXT,
+    done       INTEGER NOT NULL DEFAULT 0,
+    done_at    INTEGER,
+    created_at INTEGER NOT NULL,
+    source     TEXT NOT NULL DEFAULT 'manual',
+    message_id TEXT NOT NULL DEFAULT '',
+    folder     TEXT NOT NULL DEFAULT '',
+    uid        INTEGER NOT NULL DEFAULT 0,
+    from_name  TEXT NOT NULL DEFAULT '',
+    from_addr  TEXT NOT NULL DEFAULT '',
+    subject    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS todos_by_account ON todos (account, done, due);
 ";
+
+/// Una cosa da fare. Può nascere da una mail (a mano o da Jev): allora tiene
+/// mittente, oggetto e Message-ID, che la ritrova anche dopo uno spostamento.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Todo {
+    pub id: i64,
+    pub title: String,
+    pub notes: String,
+    /// Scadenza, giorno del calendario: "2026-12-02".
+    pub due: Option<String>,
+    pub done: bool,
+    pub done_at: Option<i64>,
+    pub created_at: i64,
+    /// `manual` o `jev`.
+    pub source: String,
+    pub message_id: String,
+    /// Dov'era la mail quando è nato il da fare (uid 0 se si è spostata subito).
+    pub folder: String,
+    pub uid: u32,
+    pub from_name: String,
+    pub from_addr: String,
+    pub subject: String,
+}
+
+/// Quello che si cambia di un da fare.
+pub struct TodoChange<'a> {
+    pub title: &'a str,
+    pub notes: &'a str,
+    pub due: Option<&'a str>,
+    pub done: bool,
+}
+
+const TODO_COLUMNS: &str =
+    "id, title, notes, due, done, done_at, created_at, source, message_id, folder, uid, from_name, from_addr, subject";
+
+fn todo_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Todo> {
+    Ok(Todo {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        notes: r.get(2)?,
+        due: r.get(3)?,
+        done: r.get(4)?,
+        done_at: r.get(5)?,
+        created_at: r.get(6)?,
+        source: r.get(7)?,
+        message_id: r.get(8)?,
+        folder: r.get(9)?,
+        uid: r.get(10)?,
+        from_name: r.get(11)?,
+        from_addr: r.get(12)?,
+        subject: r.get(13)?,
+    })
+}
 
 /// Voci del registro delle regole tenute per ogni casella.
 const RULE_LOG_KEEP: u32 = 300;
+
+/// Risultati di Jev tenuti per ogni casella.
+const JEV_LOG_KEEP: u32 = 500;
+
+/// Che cosa ha risposto Jev su un messaggio e che cosa ne è seguito.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JevLog {
+    pub id: i64,
+    pub at: i64,
+    /// Dov'era il messaggio quando Jev l'ha guardato.
+    pub folder: String,
+    pub uid: u32,
+    pub from_name: String,
+    pub from_addr: String,
+    pub subject: String,
+    /// `live`: posta arrivata, le azioni sono partite subito; `trial`: prova,
+    /// nessuna azione; `applied`: prova applicata dopo.
+    pub status: String,
+    /// Le risposte di Jev, domanda per domanda (`jev::Outcome`).
+    pub outcomes: serde_json::Value,
+    /// Che cosa fare con il messaggio secondo le risposte sicure (`jev::Actions`).
+    pub actions: serde_json::Value,
+    pub done: Vec<String>,
+    pub errors: Vec<String>,
+    pub model: String,
+    /// Token mandati a TypeSafe: si pagano solo quelli.
+    pub tokens: u64,
+}
+
+const JEV_COLUMNS: &str =
+    "id, at, folder, uid, from_name, from_addr, subject, status, outcomes, actions, done, errors, model, tokens";
+
+fn jev_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JevLog> {
+    let lines = |s: String| -> Vec<String> { s.lines().map(str::to_string).collect() };
+    let json = |s: String| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null);
+    Ok(JevLog {
+        id: r.get(0)?,
+        at: r.get(1)?,
+        folder: r.get(2)?,
+        uid: r.get(3)?,
+        from_name: r.get(4)?,
+        from_addr: r.get(5)?,
+        subject: r.get(6)?,
+        status: r.get(7)?,
+        outcomes: json(r.get(8)?),
+        actions: json(r.get(9)?),
+        done: lines(r.get(10)?),
+        errors: lines(r.get(11)?),
+        model: r.get(12)?,
+        tokens: r.get::<_, i64>(13)?.max(0) as u64,
+    })
+}
 
 const CONTACT_COLUMNS: &str = "id, address, name, company, phone, notes, created";
 
@@ -773,7 +922,7 @@ impl Store {
     /// la casella torna (stesso indirizzo, stesso id) ritrova i suoi contatti.
     pub fn drop_account(&self, account: &str) -> Result<()> {
         let db = self.db();
-        for table in ["folders", "messages", "bodies", "rule_marks", "rule_log", "auto_replies_sent"] {
+        for table in ["folders", "messages", "bodies", "rule_marks", "rule_log", "auto_replies_sent", "jev_log", "jev_asked"] {
             db.execute(&format!("DELETE FROM {table} WHERE account = ?1"), [account])?;
         }
         Ok(())
@@ -859,6 +1008,195 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    // ---- risultati di Jev ----
+
+    /// Aggiunge un risultato e restituisce il suo numero.
+    pub fn add_jev_log(&self, account: &str, e: &JevLog) -> Result<i64> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO jev_log (account, at, folder, uid, from_name, from_addr, subject, status, outcomes, actions,
+                                  done, errors, model, tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                account,
+                e.at,
+                e.folder,
+                e.uid,
+                e.from_name,
+                e.from_addr,
+                e.subject,
+                e.status,
+                e.outcomes.to_string(),
+                e.actions.to_string(),
+                e.done.join("\n"),
+                e.errors.join("\n"),
+                e.model,
+                e.tokens as i64,
+            ],
+        )?;
+        let id = db.last_insert_rowid();
+        db.execute(
+            "DELETE FROM jev_log WHERE account = ?1 AND id NOT IN
+             (SELECT id FROM jev_log WHERE account = ?1 ORDER BY id DESC LIMIT ?2)",
+            params![account, JEV_LOG_KEEP],
+        )?;
+        Ok(id)
+    }
+
+    /// Risultati di Jev, dal più recente.
+    pub fn jev_log(&self, account: &str) -> Result<Vec<JevLog>> {
+        let db = self.db();
+        let mut stmt = db.prepare(&format!("SELECT {JEV_COLUMNS} FROM jev_log WHERE account = ?1 ORDER BY id DESC"))?;
+        let rows = stmt.query_map([account], jev_from_row)?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn jev_entry(&self, account: &str, id: i64) -> Result<Option<JevLog>> {
+        Ok(self
+            .db()
+            .query_row(&format!("SELECT {JEV_COLUMNS} FROM jev_log WHERE account = ?1 AND id = ?2"), params![account, id], jev_from_row)
+            .optional()?)
+    }
+
+    /// Una prova applicata: le azioni sono partite adesso.
+    pub fn jev_applied(&self, account: &str, id: i64, done: &[String], errors: &[String]) -> Result<()> {
+        self.db().execute(
+            "UPDATE jev_log SET status = 'applied', done = ?3, errors = ?4 WHERE account = ?1 AND id = ?2",
+            params![account, id, done.join("\n"), errors.join("\n")],
+        )?;
+        Ok(())
+    }
+
+    /// Svuota i risultati. I messaggi già chiesti restano segnati: Jev non li
+    /// richiede comunque.
+    pub fn clear_jev_log(&self, account: &str) -> Result<()> {
+        self.db().execute("DELETE FROM jev_log WHERE account = ?1", [account])?;
+        Ok(())
+    }
+
+    /// Un messaggio di Posta in arrivo a cui Jev ha già risposto. I segni di una
+    /// numerazione vecchia (cartella rinumerata dal server) si buttano.
+    pub fn mark_jev_asked(&self, account: &str, uidvalidity: u32, uid: u32) -> Result<()> {
+        let db = self.db();
+        db.execute(
+            "INSERT OR IGNORE INTO jev_asked (account, uidvalidity, uid) VALUES (?1, ?2, ?3)",
+            params![account, uidvalidity, uid],
+        )?;
+        db.execute("DELETE FROM jev_asked WHERE account = ?1 AND uidvalidity != ?2", params![account, uidvalidity])?;
+        Ok(())
+    }
+
+    pub fn jev_asked(&self, account: &str, uidvalidity: u32) -> Result<HashSet<u32>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT uid FROM jev_asked WHERE account = ?1 AND uidvalidity = ?2")?;
+        let rows = stmt.query_map(params![account, uidvalidity], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    // ---- da fare ----
+
+    pub fn add_todo(&self, account: &str, t: &Todo) -> Result<i64> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO todos (account, title, notes, due, done, done_at, created_at, source, message_id, folder, uid,
+                                from_name, from_addr, subject)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                account,
+                t.title,
+                t.notes,
+                t.due,
+                t.done,
+                t.done_at,
+                t.created_at,
+                t.source,
+                t.message_id,
+                t.folder,
+                t.uid,
+                t.from_name,
+                t.from_addr,
+                t.subject,
+            ],
+        )?;
+        Ok(db.last_insert_rowid())
+    }
+
+    /// I da fare della casella: prima quelli aperti, per scadenza (senza
+    /// scadenza in fondo), poi i fatti dal più recente.
+    pub fn todos(&self, account: &str) -> Result<Vec<Todo>> {
+        let db = self.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT {TODO_COLUMNS} FROM todos WHERE account = ?1
+             ORDER BY done, CASE WHEN done = 0 THEN due IS NULL END, CASE WHEN done = 0 THEN due END,
+                      done_at DESC, id DESC"
+        ))?;
+        let rows = stmt.query_map([account], todo_from_row)?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn todo(&self, account: &str, id: i64) -> Result<Option<Todo>> {
+        Ok(self
+            .db()
+            .query_row(&format!("SELECT {TODO_COLUMNS} FROM todos WHERE account = ?1 AND id = ?2"), params![account, id], todo_from_row)
+            .optional()?)
+    }
+
+    /// Un da fare ancora aperto per questa mail, se c'è.
+    pub fn open_todo_for(&self, account: &str, message_id: &str) -> Result<Option<Todo>> {
+        if message_id.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .db()
+            .query_row(
+                &format!("SELECT {TODO_COLUMNS} FROM todos WHERE account = ?1 AND message_id = ?2 AND done = 0 LIMIT 1"),
+                params![account, message_id],
+                todo_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Cambia titolo, note, scadenza e stato; `done_at` segue lo stato.
+    pub fn update_todo(&self, account: &str, id: i64, c: &TodoChange<'_>, now: i64) -> Result<bool> {
+        let n = self.db().execute(
+            "UPDATE todos SET title = ?3, notes = ?4, due = ?5,
+                    done_at = CASE WHEN ?6 = 0 THEN NULL WHEN done = 1 THEN done_at ELSE ?7 END,
+                    done = ?6
+             WHERE account = ?1 AND id = ?2",
+            params![account, id, c.title, c.notes, c.due, c.done, now],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_todo(&self, account: &str, id: i64) -> Result<()> {
+        self.db().execute("DELETE FROM todos WHERE account = ?1 AND id = ?2", params![account, id])?;
+        Ok(())
+    }
+
+    /// Da fare aperti e, fra questi, quelli in scadenza entro `today` ("2026-11-29").
+    pub fn todo_counts(&self, account: &str, today: &str) -> Result<(u32, u32)> {
+        Ok(self.db().query_row(
+            "SELECT COUNT(*), COALESCE(SUM(due IS NOT NULL AND due <= ?2), 0) FROM todos WHERE account = ?1 AND done = 0",
+            params![account, today],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Dove si trova adesso una mail, dal suo Message-ID.
+    pub fn find_message(&self, account: &str, message_id: &str) -> Result<Option<(String, u32)>> {
+        if message_id.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT folder, uid FROM messages WHERE account = ?1 AND message_id = ?2 ORDER BY date DESC LIMIT 1",
+                params![account, message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Quando la risposta automatica `reply` è partita per l'ultima volta verso `address`.
@@ -1259,6 +1597,91 @@ mod tests {
         s.save_contact("b", &ContactInput { address: "u3@x.it".into(), ..Default::default() }).unwrap();
         assert_eq!(s.unread_by_contact("a", "INBOX").unwrap(), (1, 2));
         assert_eq!(s.unread_by_contact("a", "Vuota").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn jev_log_keeps_trials_until_applied() {
+        let s = Store::in_memory().unwrap();
+        let entry = JevLog {
+            at: 100,
+            folder: "INBOX".into(),
+            uid: 7,
+            subject: "Fattura".into(),
+            status: "trial".into(),
+            outcomes: serde_json::json!([{ "question": "Cartella", "answer": "Fatture" }]),
+            actions: serde_json::json!({ "moveTo": "Fatture" }),
+            tokens: 210,
+            ..Default::default()
+        };
+        let id = s.add_jev_log("a@x.it", &entry).unwrap();
+        s.add_jev_log("b@x.it", &entry).unwrap();
+        let list = s.jev_log("a@x.it").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].uid, list[0].tokens, list[0].status.as_str()), (7, 210, "trial"));
+        assert_eq!(list[0].outcomes[0]["answer"], "Fatture");
+        assert_eq!(list[0].actions["moveTo"], "Fatture");
+
+        s.jev_applied("a@x.it", id, &["Spostato in «Fatture»".into()], &[]).unwrap();
+        let e = s.jev_entry("a@x.it", id).unwrap().unwrap();
+        assert_eq!((e.status.as_str(), e.done.as_slice()), ("applied", &["Spostato in «Fatture»".to_string()][..]));
+        assert!(s.jev_entry("b@x.it", id).unwrap().is_none(), "ogni casella i suoi");
+
+        s.clear_jev_log("a@x.it").unwrap();
+        assert!(s.jev_log("a@x.it").unwrap().is_empty());
+        assert_eq!(s.jev_log("b@x.it").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn jev_asked_survives_clearing_results_not_renumbering() {
+        let s = Store::in_memory().unwrap();
+        s.mark_jev_asked("a@x.it", 5, 10).unwrap();
+        s.mark_jev_asked("a@x.it", 5, 10).unwrap();
+        s.mark_jev_asked("a@x.it", 5, 11).unwrap();
+        s.mark_jev_asked("b@x.it", 5, 12).unwrap();
+        assert_eq!(s.jev_asked("a@x.it", 5).unwrap(), HashSet::from([10, 11]));
+        s.clear_jev_log("a@x.it").unwrap();
+        assert_eq!(s.jev_asked("a@x.it", 5).unwrap().len(), 2, "svuotare i risultati non fa richiedere niente");
+        // Cartella rinumerata dal server: i numeri vecchi non valgono più
+        s.mark_jev_asked("a@x.it", 6, 1).unwrap();
+        assert!(s.jev_asked("a@x.it", 5).unwrap().is_empty());
+        assert_eq!(s.jev_asked("a@x.it", 6).unwrap(), HashSet::from([1]));
+        assert_eq!(s.jev_asked("b@x.it", 5).unwrap(), HashSet::from([12]));
+        s.drop_account("a@x.it").unwrap();
+        assert!(s.jev_asked("a@x.it", 6).unwrap().is_empty());
+    }
+
+    #[test]
+    fn todos_order_counts_and_done() {
+        let s = Store::in_memory().unwrap();
+        let add = |title: &str, due: Option<&str>, message_id: &str| {
+            s.add_todo(
+                "a@x.it",
+                &Todo { title: title.into(), due: due.map(str::to_string), message_id: message_id.into(), created_at: 1, ..Default::default() },
+            )
+            .unwrap()
+        };
+        let later = add("Ordinare il tessuto", Some("2026-12-10"), "");
+        let open = add("Senza scadenza", None, "");
+        let late = add("Pagare la fattura", Some("2026-11-20"), "m1@x.it");
+        let titles = |s: &Store| s.todos("a@x.it").unwrap().into_iter().map(|t| t.title).collect::<Vec<_>>();
+        assert_eq!(titles(&s), ["Pagare la fattura", "Ordinare il tessuto", "Senza scadenza"]);
+        assert_eq!(s.todo_counts("a@x.it", "2026-11-29").unwrap(), (3, 1));
+        assert!(s.open_todo_for("a@x.it", "m1@x.it").unwrap().is_some());
+
+        let change = |due: Option<&'static str>, done: bool| TodoChange { title: "Pagare la fattura", notes: "", due, done };
+        assert!(s.update_todo("a@x.it", late, &change(Some("2026-11-20"), true), 500).unwrap());
+        let t = s.todo("a@x.it", late).unwrap().unwrap();
+        assert_eq!((t.done, t.done_at), (true, Some(500)));
+        assert!(s.open_todo_for("a@x.it", "m1@x.it").unwrap().is_none(), "fatto: non conta più");
+        assert_eq!(s.todo_counts("a@x.it", "2026-11-29").unwrap(), (2, 0));
+        assert_eq!(titles(&s).last().map(String::as_str), Some("Pagare la fattura"), "i fatti in fondo");
+        // Di nuovo da fare: la data in cui era stato fatto sparisce
+        s.update_todo("a@x.it", late, &change(None, false), 600).unwrap();
+        assert_eq!(s.todo("a@x.it", late).unwrap().unwrap().done_at, None);
+
+        s.delete_todo("a@x.it", open).unwrap();
+        assert!(s.todo("a@x.it", open).unwrap().is_none());
+        assert!(s.todo("b@x.it", later).unwrap().is_none(), "ogni casella i suoi");
     }
 
     #[test]

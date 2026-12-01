@@ -31,8 +31,8 @@ use tauri::{AppHandle, Emitter};
 use crate::AppState;
 use crate::accounts::Account;
 use crate::commands::{self, MsgRef, Outgoing};
-use crate::store::{Flag, Folder, RuleLog};
-use crate::{imap, render, smtp, sync};
+use crate::store::{Flag, Folder, JevLog, RuleLog};
+use crate::{imap, jev, render, smtp, sync, todos};
 
 const INBOX: &str = "INBOX";
 /// Parola chiave IMAP dei messaggi già passati dalle regole di un Postamon.
@@ -181,8 +181,9 @@ pub struct Rules {
     path: PathBuf,
     map: Mutex<BTreeMap<String, MailRules>>,
     /// Una passata alla volta: il controllo periodico e una sincronizzazione
-    /// chiesta dall'interfaccia possono arrivare insieme.
-    turn: tokio::sync::Mutex<()>,
+    /// chiesta dall'interfaccia possono arrivare insieme. La prende anche Jev
+    /// quando applica una prova.
+    pub(crate) turn: tokio::sync::Mutex<()>,
 }
 
 impl Rules {
@@ -581,8 +582,26 @@ struct Pass {
     contacts: HashSet<String>,
     displays: HashMap<String, String>,
     trash: Option<String>,
+    /// Posta indesiderata: un messaggio finito lì non diventa un da fare.
+    junk: Option<String>,
     touched: BTreeSet<String>,
     logged: bool,
+    /// Le domande di Jev, solo per la posta che arriva.
+    jev: Option<jev::PassJev>,
+    /// Jev ha aggiunto qualcosa ai da fare.
+    todos: bool,
+    /// Messaggi che Jev ha tolto da Posta in arrivo lasciandoli da leggere.
+    moved: Vec<Moved>,
+}
+
+/// Un messaggio da leggere che Jev ha spostato in un'altra cartella: si
+/// annuncia lo stesso, se no con Posta in arrivo vuota non arriverebbe nessun
+/// avviso. Quelli segnati come letti o finiti nella posta indesiderata no.
+#[derive(Clone, Debug)]
+pub struct Moved {
+    pub from: String,
+    pub subject: String,
+    pub folder: String,
 }
 
 impl Pass {
@@ -593,8 +612,12 @@ impl Pass {
             contacts,
             displays,
             trash: state.store.folder_with_role(&acc.id, "trash")?,
+            junk: state.store.folder_with_role(&acc.id, "junk")?,
             touched: BTreeSet::from([INBOX.to_string()]),
             logged: false,
+            jev: None,
+            todos: false,
+            moved: Vec::new(),
         })
     }
 
@@ -605,19 +628,23 @@ impl Pass {
 
 /// Applica regole e risposte automatiche ai messaggi arrivati in Posta in
 /// arrivo dall'ultima volta. Va chiamata dopo ogni sincronizzazione di INBOX.
-pub async fn apply_new(app: &AppHandle, state: &AppState, acc: &Account) -> Result<()> {
+/// Restituisce i messaggi da leggere che Jev ha spostato, da annunciare.
+pub async fn apply_new(app: &AppHandle, state: &AppState, acc: &Account) -> Result<Vec<Moved>> {
     let _turn = state.rules.turn.lock().await;
     let Some(validity) = state.store.uidvalidity(&acc.id, INBOX)? else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let max = state.store.max_uid(&acc.id, INBOX)?.unwrap_or(0);
     let after = match state.store.rule_mark(&acc.id)? {
         Some((v, uid)) if v == validity => uid,
         // Prima volta, o cartella rinumerata dal server: quello che c'è resta com'è.
-        _ => return state.store.set_rule_mark(&acc.id, validity, max),
+        _ => {
+            state.store.set_rule_mark(&acc.id, validity, max)?;
+            return Ok(Vec::new());
+        }
     };
     if max <= after {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let uids = state.store.uids_after(&acc.id, INBOX, after, BATCH)?;
     let mark = if uids.len() < BATCH as usize { max } else { uids.last().copied().unwrap_or(max) };
@@ -625,21 +652,22 @@ pub async fn apply_new(app: &AppHandle, state: &AppState, acc: &Account) -> Resu
     // un messaggio rimasto senza regole che uno inoltrato due volte.
     state.store.set_rule_mark(&acc.id, validity, mark)?;
     let cfg = state.rules.get(&acc.id);
-    if !cfg.rules.iter().any(|r| r.enabled) && !cfg.replies.iter().any(|r| r.enabled) {
-        return Ok(());
+    let jev = jev::PassJev::start(state, acc);
+    if !cfg.rules.iter().any(|r| r.enabled) && !cfg.replies.iter().any(|r| r.enabled) && jev.is_none() {
+        return Ok(Vec::new());
     }
     let claimed = with_imap!(state, acc, |c| imap::claim(c, INBOX, &uids, KEYWORD))?;
     if claimed.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut pass = Pass::new(state, acc)?;
+    pass.jev = jev;
     for uid in claimed {
         if let Err(e) = handle(app, state, acc, &cfg, &mut pass, uid).await {
             eprintln!("regole: messaggio {uid} di {}: {e:#}", acc.email);
         }
     }
-    finish(app, state, acc, pass).await;
-    Ok(())
+    Ok(finish(app, state, acc, pass).await)
 }
 
 async fn handle(app: &AppHandle, state: &AppState, acc: &Account, cfg: &MailRules, pass: &mut Pass, uid: u32) -> Result<()> {
@@ -647,7 +675,33 @@ async fn handle(app: &AppHandle, state: &AppState, acc: &Account, cfg: &MailRule
     let m = incoming(&raw)?;
     let now = Local::now();
     let in_contacts = pass.contacts.contains(&m.from.1.to_lowercase());
-    let plan = plan(&cfg.rules, &m, in_contacts);
+    let mut plan = plan(&cfg.rules, &m, in_contacts);
+    // Jev, se le regole non hanno già deciso dove va il messaggio. Le sue azioni
+    // si uniscono a quelle delle regole; quelle che decide lui finiscono anche
+    // nel suo risultato.
+    let mut jev_log: Option<JevLog> = None;
+    let (mut jev_move, mut jev_read, mut jev_flag) = (false, false, false);
+    // Da fare chiesto da Jev: (inizio del titolo, giorni alla scadenza).
+    let mut jev_todo: Option<(Option<String>, Option<u32>)> = None;
+    if !plan.delete
+        && plan.move_to.is_none()
+        && let Some(j) = pass.jev.as_mut()
+    {
+        let (actions, log) = jev::on_arrival(state, j, &m, in_contacts, uid).await;
+        if actions.todo {
+            jev_todo = Some((actions.todo_title.clone(), actions.due_days));
+        }
+        if let Some(dest) = actions.move_to {
+            plan.move_to = Some(dest);
+            jev_move = true;
+        }
+        jev_read = actions.mark_read && !plan.mark_read;
+        jev_flag = actions.flag && !plan.flag;
+        plan.mark_read |= actions.mark_read;
+        plan.flag |= actions.flag;
+        plan.rules.extend(actions.by.iter().map(|n| format!("Jev · {n}")));
+        jev_log = Some(log);
+    }
     let arrived = if m.date > 0 && m.date < now.timestamp() { local_time(m.date) } else { None };
     let reply = if plan.delete {
         None
@@ -697,16 +751,18 @@ async fn handle(app: &AppHandle, state: &AppState, acc: &Account, cfg: &MailRule
         }
     }
     if plan.mark_read {
-        match set_flag(state, acc, uid, Flag::Seen).await {
-            Ok(()) => entry.done.push("Segnato come letto".into()),
-            Err(e) => entry.errors.push(format!("Non segnato come letto: {e:#}")),
-        }
+        let result = match set_flag(state, acc, uid, Flag::Seen).await {
+            Ok(()) => Ok("Segnato come letto".to_string()),
+            Err(e) => Err(format!("Non segnato come letto: {e:#}")),
+        };
+        note(&mut entry, jev_log.as_mut().filter(|_| jev_read), result);
     }
     if plan.flag {
-        match set_flag(state, acc, uid, Flag::Flagged).await {
-            Ok(()) => entry.done.push("Contrassegnato".into()),
-            Err(e) => entry.errors.push(format!("Non contrassegnato: {e:#}")),
-        }
+        let result = match set_flag(state, acc, uid, Flag::Flagged).await {
+            Ok(()) => Ok("Contrassegnato".to_string()),
+            Err(e) => Err(format!("Non contrassegnato: {e:#}")),
+        };
+        note(&mut entry, jev_log.as_mut().filter(|_| jev_flag), result);
     }
     if plan.delete {
         match commands::delete_message(state, acc, INBOX, uid).await {
@@ -716,25 +772,77 @@ async fn handle(app: &AppHandle, state: &AppState, acc: &Account, cfg: &MailRule
             }
             Err(e) => entry.errors.push(format!("Non spostato nel cestino: {e:#}")),
         }
-    } else if let Some(dest) = &plan.move_to {
+    }
+    // Dove resta il messaggio: dopo uno spostamento il numero cambia, il da
+    // fare lo ritrova dal Message-ID.
+    let (mut now_in, mut now_uid) = (INBOX.to_string(), uid);
+    if !plan.delete
+        && let Some(dest) = &plan.move_to
+    {
         let display = pass.display(dest).to_string();
-        match move_message(state, acc, uid, dest).await {
+        let unseen = !plan.mark_read && state.store.summary(&acc.id, INBOX, uid)?.is_some_and(|s| !s.seen);
+        let result = match move_message(state, acc, uid, dest).await {
             Ok(()) => {
-                entry.done.push(format!("Spostato in «{display}»"));
                 pass.touched.insert(dest.clone());
+                (now_in, now_uid) = (dest.clone(), 0);
+                let hidden = [&pass.junk, &pass.trash].iter().any(|f| f.as_deref() == Some(dest.as_str()));
+                if jev_move && unseen && !hidden {
+                    let from = if m.from.0.is_empty() { m.from.1.clone() } else { m.from.0.clone() };
+                    pass.moved.push(Moved { from, subject: m.subject.clone(), folder: display.clone() });
+                }
+                Ok(format!("Spostato in «{display}»"))
             }
-            Err(e) => entry.errors.push(format!("Non spostato in «{display}»: {e:#}")),
-        }
+            Err(e) => Err(format!("Non spostato in «{display}»: {e:#}")),
+        };
+        note(&mut entry, jev_log.as_mut().filter(|_| jev_move), result);
+    }
+    let in_junk = pass.junk.as_deref().is_some_and(|j| j == now_in);
+    if let Some((prefix, due)) = jev_todo.filter(|_| !plan.delete && !in_junk) {
+        let result = match todos::from_mail(state, &acc.id, &m, &now_in, now_uid, prefix.as_deref(), due, "jev") {
+            Ok(Some(t)) => {
+                pass.todos = true;
+                let when = t.due.as_deref().map(|d| format!(", entro il {}", todos::short_date(d))).unwrap_or_default();
+                Ok(format!("Aggiunto ai da fare: «{}»{when}", t.title))
+            }
+            Ok(None) => Ok("C'era già un da fare aperto per questa mail".to_string()),
+            Err(e) => Err(format!("Non aggiunto ai da fare: {e:#}")),
+        };
+        note(&mut entry, jev_log.as_mut(), result);
     }
     if !entry.done.is_empty() || !entry.errors.is_empty() {
         state.store.add_rule_log(&acc.id, &entry)?;
         pass.logged = true;
     }
+    if let Some(log) = jev_log {
+        state.store.add_jev_log(&acc.id, &log)?;
+        if let Some(j) = pass.jev.as_mut() {
+            j.logged = true;
+        }
+    }
     Ok(())
 }
 
+/// L'esito di un'azione nel registro delle regole e, se l'ha decisa Jev, anche
+/// nel suo risultato.
+fn note(entry: &mut RuleLog, jev: Option<&mut JevLog>, result: std::result::Result<String, String>) {
+    match result {
+        Ok(line) => {
+            if let Some(j) = jev {
+                j.done.push(line.clone());
+            }
+            entry.done.push(line);
+        }
+        Err(line) => {
+            if let Some(j) = jev {
+                j.errors.push(line.clone());
+            }
+            entry.errors.push(line);
+        }
+    }
+}
+
 /// Dopo una passata: contatori delle cartelle toccate e avvisi all'interfaccia.
-async fn finish(app: &AppHandle, state: &AppState, acc: &Account, pass: Pass) {
+async fn finish(app: &AppHandle, state: &AppState, acc: &Account, pass: Pass) -> Vec<Moved> {
     if pass.touched.len() > 1 {
         let _: Result<bool> = async { with_imap!(state, acc, |c| imap::refresh_counts(c, &state.store, &acc.id, INBOX)) }.await;
     }
@@ -744,9 +852,16 @@ async fn finish(app: &AppHandle, state: &AppState, acc: &Account, pass: Pass) {
     if pass.logged {
         let _ = app.emit("rules-log", serde_json::json!({ "accountId": acc.id }));
     }
+    if pass.jev.as_ref().is_some_and(|j| j.logged) {
+        let _ = app.emit("jev-log", serde_json::json!({ "accountId": acc.id }));
+    }
+    if pass.todos {
+        todos::changed(app, &acc.id);
+    }
+    pass.moved
 }
 
-async fn set_flag(state: &AppState, acc: &Account, uid: u32, flag: Flag) -> Result<()> {
+pub(crate) async fn set_flag(state: &AppState, acc: &Account, uid: u32, flag: Flag) -> Result<()> {
     let (name, seen) = match flag {
         Flag::Seen => ("\\Seen", true),
         Flag::Flagged => ("\\Flagged", false),
@@ -759,7 +874,7 @@ async fn set_flag(state: &AppState, acc: &Account, uid: u32, flag: Flag) -> Resu
     Ok(())
 }
 
-async fn move_message(state: &AppState, acc: &Account, uid: u32, dest: &str) -> Result<()> {
+pub(crate) async fn move_message(state: &AppState, acc: &Account, uid: u32, dest: &str) -> Result<()> {
     let unseen = state.store.summary(&acc.id, INBOX, uid)?.is_some_and(|s| !s.seen);
     with_imap!(state, acc, |c| imap::move_to(c, INBOX, uid, dest))?;
     state.store.remove_message(&acc.id, INBOX, uid)?;

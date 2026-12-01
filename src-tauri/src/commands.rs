@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
@@ -978,19 +979,34 @@ pub struct SendReport {
     pub(crate) warning: Option<String>,
 }
 
-#[tauri::command]
-pub async fn message_send(app: AppHandle, state: St<'_>, input: Outgoing) -> Res<SendReport> {
-    send_message(&app, &state, input).await.map_err(fail)
+/// Bozza da cui viene il messaggio in scrittura.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftRef {
+    pub(crate) folder: String,
+    pub(crate) uid: u32,
+    /// Allegati della bozza che restano (indici di `render::attachment_list`).
+    #[serde(default)]
+    pub(crate) keep: Vec<u32>,
 }
 
-pub(crate) async fn send_message(app: &AppHandle, state: &AppState, input: Outgoing) -> Result<SendReport> {
-    let acc = state.accounts.get(&input.account_id)?;
+#[tauri::command]
+pub async fn message_send(app: AppHandle, state: St<'_>, input: Outgoing, draft: Option<DraftRef>) -> Res<SendReport> {
+    send_with_draft(&app, &state, input, draft).await.map_err(fail)
+}
+
+/// File da allegare: quelli scelti sul PC, quelli del messaggio inoltrato e
+/// quelli tenuti della bozza da cui si riparte.
+async fn outgoing_files(
+    state: &AppState,
+    acc: &Account,
+    input: &Outgoing,
+    draft: Option<&DraftRef>,
+) -> Result<Vec<smtp::OutgoingFile>> {
     let mut files = Vec::new();
-    let mut total: u64 = 0;
     for p in &input.attachments {
         let path = Path::new(p);
         let data = std::fs::read(path).with_context(|| format!("Lettura di {p} non riuscita"))?;
-        total += data.len() as u64;
         files.push(smtp::OutgoingFile {
             name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "allegato".into()),
             mime: mime_guess::from_path(path).first_or_octet_stream().essence_str().to_string(),
@@ -998,45 +1014,92 @@ pub(crate) async fn send_message(app: &AppHandle, state: &AppState, input: Outgo
         });
     }
     if let Some(f) = &input.forward {
-        let raw = load_raw(state, &acc, &f.folder, f.uid).await?;
+        let raw = load_raw(state, acc, &f.folder, f.uid).await?;
         for (name, mime, data) in render::all_attachments(&raw)? {
-            total += data.len() as u64;
             files.push(smtp::OutgoingFile { name, mime, data });
         }
     }
-    if total > MAX_ATTACHMENTS {
+    if let Some(d) = draft.filter(|d| !d.keep.is_empty()) {
+        let raw = load_raw(state, acc, &d.folder, d.uid)
+            .await
+            .context("La bozza non è più sul server: i suoi allegati non si possono mandare")?;
+        for &index in &d.keep {
+            let (name, mime, data) = render::attachment_data(&raw, index)?;
+            files.push(smtp::OutgoingFile { name, mime, data });
+        }
+    }
+    if files.iter().map(|f| f.data.len() as u64).sum::<u64>() > MAX_ATTACHMENTS {
         bail!("Gli allegati sono troppo grandi per il server di posta (massimo circa 360 MB in tutto)");
     }
+    Ok(files)
+}
+
+fn mail_draft<'a>(input: &'a Outgoing, signature: Option<&'a Signature>, files: Vec<smtp::OutgoingFile>) -> smtp::Draft<'a> {
+    smtp::Draft {
+        to: &input.to,
+        cc: &input.cc,
+        bcc: &input.bcc,
+        subject: &input.subject,
+        body: &input.body,
+        quote: &input.quote,
+        signature: signature.map(|s| s.html.as_str()),
+        files,
+        in_reply_to: input.in_reply_to.clone(),
+        references: input.references.clone(),
+        auto: input.auto.clone(),
+    }
+}
+
+/// Toglie per sempre una bozza dal server (non va nel cestino: ce n'è una più nuova o è partita).
+async fn discard_draft(state: &AppState, acc: &Account, draft: &DraftRef) -> Result<()> {
+    with_imap!(state, acc, |c| imap::delete(c, &draft.folder, draft.uid, None))?;
+    state.store.remove_message(&acc.id, &draft.folder, draft.uid)?;
+    Ok(())
+}
+
+pub(crate) async fn send_message(app: &AppHandle, state: &AppState, input: Outgoing) -> Result<SendReport> {
+    send_with_draft(app, state, input, None).await
+}
+
+async fn send_with_draft(app: &AppHandle, state: &AppState, input: Outgoing, draft: Option<DraftRef>) -> Result<SendReport> {
+    let acc = state.accounts.get(&input.account_id)?;
+    let files = outgoing_files(state, &acc, &input, draft.as_ref()).await?;
     let signature = match &input.signature_id {
         Some(id) => Some(state.signatures.get(id).context("La firma scelta non c'è più: scegline un'altra")?),
         None => None,
     };
-    let message = smtp::build(
-        &acc,
-        smtp::Draft {
-            to: &input.to,
-            cc: &input.cc,
-            bcc: &input.bcc,
-            subject: &input.subject,
-            body: &input.body,
-            quote: &input.quote,
-            signature: signature.as_ref().map(|s| s.html.as_str()),
-            files,
-            in_reply_to: input.in_reply_to.clone(),
-            references: input.references.clone(),
-            auto: input.auto.clone(),
-        },
-    )?;
+    let message = smtp::build(&acc, mail_draft(&input, signature.as_ref(), files))?;
     let password = accounts::password(&acc)?;
     let raw = smtp::send(&acc, &password, &message).await?;
+    let mut report = after_send(app, state, &acc, &input, &raw).await;
+    if let Some(d) = &draft {
+        match discard_draft(state, &acc, d).await {
+            Ok(()) => sync::emit_updated(app, &acc.id, &d.folder),
+            Err(e) => {
+                report.warning.get_or_insert(format!("Messaggio inviato, ma la bozza è rimasta in Bozze: {e:#}"));
+            }
+        }
+    }
+    Ok(report)
+}
 
+/// Copia in Posta inviata e segno di risposta data, dopo un invio riuscito.
+async fn after_send(app: &AppHandle, state: &AppState, acc: &Account, input: &Outgoing, raw: &[u8]) -> SendReport {
+    let sent = match state.store.folder_with_role(&acc.id, "sent") {
+        Ok(sent) => sent,
+        Err(e) => {
+            return SendReport {
+                saved_to_sent: false,
+                warning: Some(format!("Messaggio inviato, ma la copia in Posta inviata non è stata salvata: {e:#}")),
+            };
+        }
+    };
     // Inviato. Da qui in poi un errore non deve far credere che l'invio sia fallito.
-    let sent = state.store.folder_with_role(&acc.id, "sent")?;
     let after: Result<bool> = async {
         with_imap!(state, acc, |c| async {
             let mut saved = false;
             if let Some(sent) = &sent {
-                imap::append(c, sent, &raw, "(\\Seen)").await?;
+                imap::append(c, sent, raw, "(\\Seen)").await?;
                 saved = true;
             }
             if let Some(r) = &input.reply {
@@ -1049,7 +1112,7 @@ pub(crate) async fn send_message(app: &AppHandle, state: &AppState, input: Outgo
     if let Some(r) = &input.reply {
         let _ = state.store.set_flag(&acc.id, &r.folder, r.uid, Flag::Answered, true);
     }
-    Ok(match after {
+    match after {
         Ok(true) => {
             if let Some(sent) = &sent {
                 sync::emit_updated(app, &acc.id, sent);
@@ -1064,7 +1127,199 @@ pub(crate) async fn send_message(app: &AppHandle, state: &AppState, input: Outgo
             saved_to_sent: false,
             warning: Some(format!("Messaggio inviato, ma la copia in Posta inviata non è stata salvata: {e:#}")),
         },
+    }
+}
+
+// ---- bozze ----
+
+/// Stato della finestra di scrittura, salvato dentro la bozza: riaperta da
+/// Postamon (anche su un altro PC) si ritrova com'era, firma e citazione comprese.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct DraftState {
+    to: String,
+    cc: String,
+    bcc: String,
+    subject: String,
+    body: String,
+    quote: String,
+    signature_id: Option<String>,
+    in_reply_to: Option<String>,
+    references: Option<String>,
+    reply: Option<MsgRef>,
+    /// Era un inoltro: i suoi allegati ora stanno nella bozza.
+    forwarded: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedDraft {
+    /// La bozza sul server, se si è riusciti a ritrovarla dopo averla salvata.
+    draft: Option<MsgRef>,
+    /// I suoi allegati: da qui in poi viaggiano con la bozza.
+    attachments: Vec<Attachment>,
+}
+
+#[tauri::command]
+pub async fn draft_save(
+    app: AppHandle,
+    state: St<'_>,
+    input: Outgoing,
+    draft: Option<DraftRef>,
+    forwarded: bool,
+) -> Res<SavedDraft> {
+    save_draft(&app, &state, input, draft, forwarded).await.map_err(fail)
+}
+
+/// Salva il messaggio in scrittura nella cartella Bozze (creandola se manca)
+/// e toglie la versione precedente.
+pub(crate) async fn save_draft(
+    app: &AppHandle,
+    state: &AppState,
+    input: Outgoing,
+    previous: Option<DraftRef>,
+    forwarded: bool,
+) -> Result<SavedDraft> {
+    let acc = state.accounts.get(&input.account_id)?;
+    let files = outgoing_files(state, &acc, &input, previous.as_ref()).await?;
+    // Una firma eliminata nel frattempo non impedisce di salvare.
+    let signature = input.signature_id.as_deref().and_then(|id| state.signatures.get(id));
+    let (raw, message_id) = draft_raw(&acc, &input, signature.as_ref(), files, forwarded)?;
+
+    let folder = match state.store.folder_with_role(&acc.id, "drafts")? {
+        Some(folder) => folder,
+        None => with_imap!(state, acc, |c| async {
+            let created = imap::create_folder(c, "Drafts").await?;
+            let list = imap::list_folders(c).await?;
+            state.store.replace_folders(&acc.id, &list)?;
+            Ok::<_, anyhow::Error>(created)
+        })?,
+    };
+    let uid = with_imap!(state, acc, |c| imap::append_find(c, &folder, &raw, "(\\Seen \\Draft)", &message_id))?;
+
+    // Salvata. La versione di prima non serve più; se non si riesce a toglierla
+    // resta una copia in più, non si perde niente. Se la nuova non si ritrova,
+    // la vecchia resta: i suoi allegati servono ancora alla finestra di scrittura.
+    if let Some(p) = &previous
+        && let Some(uid) = uid
+        && !(p.folder == folder && p.uid == uid)
+    {
+        let _ = discard_draft(state, &acc, p).await;
+        sync::emit_updated(app, &acc.id, &p.folder);
+    }
+    let _: Result<()> = async {
+        with_imap!(state, acc, |c| imap::sync_folder(c, &state.store, &acc.id, &folder))?;
+        if let Some(uid) = uid {
+            let (preview, has_attachments) = render::digest(&raw);
+            state.store.put_body(&acc.id, &folder, uid, &raw, &preview, has_attachments)?;
+        }
+        Ok(())
+    }
+    .await;
+    sync::emit_updated(app, &acc.id, &folder);
+    Ok(match uid {
+        Some(uid) => SavedDraft { draft: Some(MsgRef { folder, uid }), attachments: render::attachment_list(&raw)? },
+        None => SavedDraft { draft: None, attachments: Vec::new() },
     })
+}
+
+/// Byte della bozza e suo Message-ID.
+pub(crate) fn draft_raw(
+    acc: &Account,
+    input: &Outgoing,
+    signature: Option<&Signature>,
+    files: Vec<smtp::OutgoingFile>,
+    forwarded: bool,
+) -> Result<(Vec<u8>, String)> {
+    let saved = DraftState {
+        to: input.to.clone(),
+        cc: input.cc.clone(),
+        bcc: input.bcc.clone(),
+        subject: input.subject.clone(),
+        body: input.body.clone(),
+        quote: input.quote.clone(),
+        signature_id: signature.map(|s| s.id.clone()),
+        in_reply_to: input.in_reply_to.clone(),
+        references: input.references.clone(),
+        reply: input.reply.clone(),
+        forwarded: forwarded || input.forward.is_some(),
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&saved)?);
+    let (message, message_id) = smtp::build_draft(acc, mail_draft(input, signature, files), &encoded)?;
+    Ok((message.formatted(), message_id))
+}
+
+/// Bozza riaperta nella finestra di scrittura.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftCompose {
+    #[serde(flatten)]
+    compose: Compose,
+    bcc: String,
+    draft: MsgRef,
+    draft_attachments: Vec<Attachment>,
+    forwarded: bool,
+}
+
+#[tauri::command]
+pub async fn draft_open(state: St<'_>, account_id: String, folder: String, uid: u32) -> Res<DraftCompose> {
+    let run = async {
+        let acc = state.accounts.get(&account_id)?;
+        let raw = load_raw(&state, &acc, &folder, uid).await?;
+        draft_compose(&acc, &raw, MsgRef { folder, uid })
+    };
+    run.await.map_err(fail)
+}
+
+pub(crate) fn draft_compose(acc: &Account, raw: &[u8], source: MsgRef) -> Result<DraftCompose> {
+    let parts = render::draft_parts(raw)?;
+    let attachments = render::attachment_list(raw)?;
+    let saved = parts.state.as_deref().and_then(|s| serde_json::from_slice::<DraftState>(s).ok());
+    let (compose, bcc, forwarded) = match saved {
+        Some(s) => (
+            Compose {
+                account_id: acc.id.clone(),
+                to: s.to,
+                cc: s.cc,
+                subject: s.subject,
+                body: s.body,
+                quote: s.quote,
+                signature_id: s.signature_id,
+                in_reply_to: s.in_reply_to,
+                references: s.references,
+                reply: s.reply,
+                forward: None,
+                forward_attachments: Vec::new(),
+            },
+            s.bcc,
+            s.forwarded,
+        ),
+        // Bozza di un altro programma (Outlook): il suo testo, firma compresa,
+        // diventa il testo del messaggio.
+        None => {
+            let list = |people: &[(String, String)]| people.iter().map(format_person).collect::<Vec<_>>().join(", ");
+            let references = parts.references.iter().map(|r| format!("<{r}>")).collect::<Vec<_>>();
+            (
+                Compose {
+                    account_id: acc.id.clone(),
+                    to: list(&parts.to),
+                    cc: list(&parts.cc),
+                    subject: parts.subject,
+                    body: parts.text,
+                    quote: String::new(),
+                    signature_id: None,
+                    in_reply_to: parts.in_reply_to,
+                    references: (!references.is_empty()).then(|| references.join(" ")),
+                    reply: None,
+                    forward: None,
+                    forward_attachments: Vec::new(),
+                },
+                list(&parts.bcc),
+                false,
+            )
+        }
+    };
+    Ok(DraftCompose { compose, bcc, draft: source, draft_attachments: attachments, forwarded })
 }
 
 // ---- chat interna ----
@@ -1672,5 +1927,78 @@ References: <m1@x.it>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nVa bene.
         assert_eq!(std::fs::read(dir.join("fattura.pdf")).unwrap(), b"vecchia");
         assert_eq!(std::fs::read(&b).unwrap(), b"due");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn outgoing(to: &str, body: &str) -> Outgoing {
+        Outgoing {
+            account_id: "marco@ds.it".into(),
+            to: to.into(),
+            cc: String::new(),
+            bcc: "Capo <capo@ds.it>".into(),
+            subject: "R: Preventivo divano".into(),
+            body: body.into(),
+            quote: "Anna ha scritto:\n> Va bene?".into(),
+            signature_id: Some("risposte".into()),
+            attachments: Vec::new(),
+            in_reply_to: Some("<m2@x.it>".into()),
+            references: Some("<m1@x.it> <m2@x.it>".into()),
+            reply: Some(MsgRef { folder: "INBOX".into(), uid: 4 }),
+            forward: None,
+            auto: None,
+        }
+    }
+
+    #[test]
+    fn draft_comes_back_as_it_was_written() {
+        let signature = Signature { id: "risposte".into(), name: "Risposte".into(), html: "<div><b>Marco</b></div>".into() };
+        // Testo lungo con accenti: l'intestazione con lo stato va spezzata su più righe.
+        let body = "Le mando le misure già concordate, così può verificarle.\n".repeat(80);
+        let input = outgoing("anna@x.it, luca@", &body);
+        let files = vec![smtp::OutgoingFile { name: "misure.pdf".into(), mime: "application/pdf".into(), data: b"%PDF".to_vec() }];
+        let (raw, id) = draft_raw(&account(), &input, Some(&signature), files, false).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.lines().all(|l| l.len() <= 998), "righe dell'intestazione troppo lunghe");
+        assert!(text.contains(&format!("Message-ID: {id}")));
+        // Per gli altri programmi: destinatario completo e Ccn nelle intestazioni.
+        assert!(text.contains("To: anna@x.it\r\n"));
+        assert!(text.contains("Bcc: \"Capo\" <capo@ds.it>") || text.contains("Bcc: Capo <capo@ds.it>"));
+
+        let d = draft_compose(&account(), &raw, MsgRef { folder: "INBOX.Drafts".into(), uid: 9 }).unwrap();
+        assert_eq!(d.compose.to, "anna@x.it, luca@");
+        assert_eq!(d.bcc, "Capo <capo@ds.it>");
+        assert_eq!(d.compose.body, body);
+        assert_eq!(d.compose.quote, "Anna ha scritto:\n> Va bene?");
+        assert_eq!(d.compose.signature_id.as_deref(), Some("risposte"));
+        assert_eq!(d.compose.in_reply_to.as_deref(), Some("<m2@x.it>"));
+        assert_eq!(d.compose.reply.as_ref().map(|r| r.uid), Some(4));
+        assert!(!d.forwarded);
+        let names: Vec<_> = d.draft_attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["misure.pdf"]);
+        assert_eq!(render::attachment_data(&raw, d.draft_attachments[0].index).unwrap().2, b"%PDF");
+    }
+
+    #[test]
+    fn empty_draft_can_be_saved() {
+        let mut input = outgoing("", "");
+        input.bcc.clear();
+        input.reply = None;
+        let (raw, _) = draft_raw(&account(), &input, None, Vec::new(), true).unwrap();
+        let d = draft_compose(&account(), &raw, MsgRef { folder: "Drafts".into(), uid: 1 }).unwrap();
+        assert_eq!(d.compose.to, "");
+        assert!(d.forwarded);
+        assert!(d.compose.signature_id.is_none());
+    }
+
+    #[test]
+    fn foreign_draft_keeps_its_text() {
+        // Bozza di Outlook: niente stato di Postamon, niente From.
+        let raw = "To: Anna <anna@x.it>\r\nSubject: Offerta\r\nIn-Reply-To: <m2@x.it>\r\n\
+Message-ID: <o1@pc>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBuongiorno,\r\nin allegato.\r\n\r\nMarco\r\n";
+        let d = draft_compose(&account(), raw.as_bytes(), MsgRef { folder: "INBOX.Drafts".into(), uid: 3 }).unwrap();
+        assert_eq!(d.compose.to, "Anna <anna@x.it>");
+        assert_eq!(d.compose.subject, "Offerta");
+        assert_eq!(d.compose.body, "Buongiorno,\nin allegato.\n\nMarco");
+        assert_eq!(d.compose.in_reply_to.as_deref(), Some("<m2@x.it>"));
+        assert!(d.compose.signature_id.is_none() && d.compose.quote.is_empty());
     }
 }

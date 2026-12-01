@@ -274,6 +274,160 @@ export interface OutlookRuleStore {
   rules: OutlookRule[];
 }
 
+// ---- Jev di TypeSafe AI (src-tauri/src/jev) ----
+
+/** Scelta fra più risposte, sì o no, gradino di una scala. */
+export type JevKind = "choice" | "noul" | "score";
+
+/** Che cosa fa Postamon con un messaggio. */
+export interface JevReaction {
+  /** Cartella (nome sul server) in cui spostare il messaggio. */
+  moveTo: string | null;
+  markRead: boolean;
+  flag: boolean;
+  /** Aggiunge il messaggio ai da fare. */
+  todo: boolean;
+}
+
+export interface JevAnswer extends JevReaction {
+  label: string;
+  /** Quando vale questa risposta, detto a Jev. */
+  description: string;
+  /** Scadenza del da fare che nasce dal messaggio, in giorni dall'arrivo (0 = lo stesso giorno). */
+  dueDays: number | null;
+  /** Inizio del titolo di quel da fare, come «Rispondere». */
+  todoTitle: string;
+  /** Reazione più morbida quando il mittente è in rubrica; null = la stessa. */
+  contacts: JevReaction | null;
+}
+
+export interface JevQuestion {
+  id: string;
+  name: string;
+  enabled: boolean;
+  kind: JevKind;
+  /** La domanda così come la legge Jev. */
+  instructions: string;
+  /** Sì o no: sempre due, prima «Sì» e poi «No». Punteggio: dal gradino più basso. */
+  answers: JevAnswer[];
+  /** Sicurezza minima (0,5–0,99) perché l'azione della risposta parta. */
+  threshold: number;
+  /** Soglia per i mittenti in rubrica, se diversa. */
+  contactThreshold: number | null;
+  /** Se Jev non è sicuro di questa domanda la mail resta in Posta in arrivo, da leggere. */
+  hold: boolean;
+}
+
+export interface JevConfig {
+  questions: JevQuestion[];
+}
+
+export interface JevProb {
+  answer: string;
+  p: number;
+}
+
+/** La risposta di Jev a una domanda su un messaggio. */
+export interface JevOutcome {
+  questionId: string;
+  question: string;
+  kind: JevKind;
+  answer: string | null;
+  confidence: number | null;
+  threshold: number;
+  /** Sicuro almeno quanto la soglia: l'azione della risposta vale. */
+  sure: boolean;
+  /** Dalla più probabile. */
+  probabilities: JevProb[];
+  score: number | null;
+  error: string | null;
+}
+
+export interface JevActions {
+  moveTo: string | null;
+  markRead: boolean;
+  flag: boolean;
+  todo: boolean;
+  dueDays: number | null;
+  todoTitle: string | null;
+  /** Domande le cui risposte hanno deciso qualcosa. */
+  by: string[];
+  /** Domande incerte che tengono la mail in Posta in arrivo. */
+  held?: string[];
+}
+
+/** `live`: posta arrivata, azioni subito; `trial`: prova da applicare; `applied`: prova applicata. */
+export type JevStatus = "live" | "trial" | "applied";
+
+export interface JevLogEntry {
+  id: number;
+  at: number;
+  folder: string;
+  uid: number;
+  fromName: string;
+  fromAddr: string;
+  subject: string;
+  status: JevStatus;
+  outcomes: JevOutcome[] | null;
+  actions: Partial<JevActions> | null;
+  done: string[];
+  errors: string[];
+  model: string;
+  /** Token mandati a TypeSafe: si pagano solo quelli. */
+  tokens: number;
+}
+
+export interface JevKeyStatus {
+  saved: boolean;
+  /** Le ultime cifre, come «…ab12». */
+  hint: string | null;
+  /** Postamon Dev usa la chiave del Postamon installato. */
+  fromInstalled: boolean;
+}
+
+export interface JevKeyTest {
+  model: string;
+  tokens: number;
+  millis: number;
+  answer: string;
+}
+
+// ---- da fare (src-tauri/src/todos.rs) ----
+
+export interface Todo {
+  id: number;
+  title: string;
+  notes: string;
+  /** Giorno di scadenza, "2026-12-02". */
+  due: string | null;
+  done: boolean;
+  doneAt: number | null;
+  createdAt: number;
+  source: "manual" | "jev";
+  /** La mail da cui è nato, se c'è. */
+  messageId: string;
+  folder: string;
+  uid: number;
+  fromName: string;
+  fromAddr: string;
+  subject: string;
+}
+
+export interface TodoInput {
+  /** null per uno nuovo. */
+  id: number | null;
+  title: string;
+  notes: string;
+  due: string | null;
+  done: boolean;
+}
+
+export interface TodoCount {
+  open: number;
+  /** In scadenza oggi o già scaduti. */
+  due: number;
+}
+
 export interface ComposeData {
   accountId: string;
   to: string;
@@ -325,6 +479,27 @@ export interface Outgoing {
 export interface SendReport {
   savedToSent: boolean;
   warning: string | null;
+}
+
+/** Bozza da cui riparte il messaggio in scrittura, con gli allegati che restano. */
+export interface DraftRef extends MsgRef {
+  keep: number[];
+}
+
+/** Bozza appena salvata: da qui in poi gli allegati viaggiano con lei. */
+export interface SavedDraft {
+  /** Assente se il server non ha permesso di ritrovarla. */
+  draft: MsgRef | null;
+  attachments: Attachment[];
+}
+
+/** Bozza riaperta nella finestra di scrittura. */
+export interface DraftData extends ComposeData {
+  bcc: string;
+  draft: MsgRef;
+  draftAttachments: Attachment[];
+  /** Era un inoltro. */
+  forwarded: boolean;
 }
 
 export interface CraftStatus {
@@ -569,7 +744,17 @@ export interface ClaudeMessageBrief {
 
 /** Azione che Claude vuole fare e che l'utente conferma. */
 export type ClaudeRequest = { id: number; client: string } & (
-  | { kind: "send"; detail: { from: string; signature: string | null; draft: ComposeData & { bcc: string } } }
+  | {
+      kind: "send";
+      detail: {
+        from: string;
+        signature: string | null;
+        /** Allegati chiesti da Claude: nome e byte, per la conferma. */
+        files?: { name: string; size: number }[];
+        /** `attachments`: percorsi dei file, che "Modifica" porta nella finestra di scrittura. */
+        draft: ComposeData & { bcc: string; attachments?: string[] };
+      };
+    }
   | {
       kind: "move";
       detail: { account: string; folder: string; destination: string; messages: ClaudeMessageBrief[] };
@@ -638,6 +823,27 @@ export const api = {
   applyRuleToExisting: (accountId: string, ruleId: string, dryRun: boolean) =>
     invoke<ExistingResult>("rule_apply_existing", { accountId, ruleId, dryRun }),
   outlookRules: (accountId: string) => invoke<{ stores: OutlookRuleStore[] }>("outlook_rules", { accountId }),
+  jevGet: (accountId: string) => invoke<JevConfig>("jev_get", { accountId }),
+  jevSave: (accountId: string, config: JevConfig) => invoke<JevConfig>("jev_save", { accountId, config }),
+  jevLog: (accountId: string) => invoke<JevLogEntry[]>("jev_log", { accountId }),
+  jevLogClear: (accountId: string) => invoke<void>("jev_log_clear", { accountId }),
+  /** Le domande sugli ultimi messaggi di Posta in arrivo, senza spostare niente. */
+  jevTry: (accountId: string, questions: JevQuestion[], limit: number) =>
+    invoke<JevLogEntry[]>("jev_try", { accountId, questions, limit }),
+  jevApply: (accountId: string, ids: number[]) => invoke<JevLogEntry[]>("jev_apply", { accountId, ids }),
+  jevKeyStatus: () => invoke<JevKeyStatus>("jev_key_status"),
+  jevKeySave: (key: string) => invoke<JevKeyStatus>("jev_key_save", { key }),
+  jevKeyDelete: () => invoke<JevKeyStatus>("jev_key_delete"),
+  jevKeyTest: () => invoke<JevKeyTest>("jev_key_test"),
+  todos: (accountId: string) => invoke<Todo[]>("todos_list", { accountId }),
+  todosCount: (accountId: string) => invoke<TodoCount>("todos_count", { accountId }),
+  saveTodo: (accountId: string, input: TodoInput) => invoke<Todo>("todo_save", { accountId, input }),
+  deleteTodo: (accountId: string, id: number) => invoke<void>("todo_delete", { accountId, id }),
+  /** Il messaggio diventa un da fare (o si ritrova quello aperto che c'è già). */
+  todoFromMessage: (accountId: string, folder: string, uid: number) =>
+    invoke<Todo>("todo_from_message", { accountId, folder, uid }),
+  /** Dove si trova adesso la mail di un da fare. */
+  locateTodo: (accountId: string, id: number) => invoke<{ folder: string; uid: number } | null>("todo_locate", { accountId, id }),
   sync: (accountId: string, folder: string, refreshFolders: boolean) =>
     invoke<{ newMessages: number }>("sync", { accountId, folder, refreshFolders }),
   messages: (accountId: string, folder: string, limit: number) =>
@@ -677,7 +883,13 @@ export const api = {
   filesInfo: (paths: string[]) => invoke<FileInfo[]>("files_info", { paths }),
   composeFrom: (accountId: string, folder: string, uid: number, mode: "reply" | "replyAll" | "forward") =>
     invoke<ComposeData>("compose_from", { accountId, folder, uid, mode }),
-  send: (input: Outgoing) => invoke<SendReport>("message_send", { input }),
+  send: (input: Outgoing, draft: DraftRef | null = null) =>
+    invoke<SendReport>("message_send", { input, draft }),
+  /** Salva nella cartella Bozze e toglie la versione `draft` di prima. */
+  saveDraft: (input: Outgoing, draft: DraftRef | null, forwarded: boolean) =>
+    invoke<SavedDraft>("draft_save", { input, draft, forwarded }),
+  openDraft: (accountId: string, folder: string, uid: number) =>
+    invoke<DraftData>("draft_open", { accountId, folder, uid }),
   craftStatus: () => invoke<CraftStatus>("craft_status"),
   craftInstall: () => invoke<SetupReport>("craft_install"),
   preview: (accountId: string, folder: string, uid: number, index: number) =>

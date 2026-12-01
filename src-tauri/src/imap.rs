@@ -551,6 +551,21 @@ pub async fn append(c: &mut Conn, folder: &str, raw: &[u8], flags: &str) -> Resu
     Ok(())
 }
 
+/// Aggiunge un messaggio a una cartella e lo ritrova dal suo Message-ID per
+/// saperne l'uid (`None` se il server non lo trova).
+pub async fn append_find(c: &mut Conn, folder: &str, raw: &[u8], flags: &str, message_id: &str) -> Result<Option<u32>> {
+    append(c, folder, raw, flags).await?;
+    if c.selected.as_deref() == Some(folder) {
+        // Cartella già aperta: il NOOP le fa vedere il messaggio appena aggiunto.
+        c.session.noop().await?;
+    } else {
+        ensure_selected(c, folder).await?;
+    }
+    let id = message_id.replace(['"', '\\'], "");
+    let found = c.session.uid_search(format!("HEADER Message-ID \"{id}\"")).await?;
+    Ok(found.into_iter().max())
+}
+
 /// Prende in carico per le regole i messaggi che nessun altro Postamon ha già
 /// trattato: quelli ancora senza la parola chiave `keyword`, che la ricevono
 /// adesso. Se il server non accetta parole chiave restituisce tutti quelli

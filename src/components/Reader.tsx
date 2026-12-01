@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Columns2,
   Download,
   File,
   FileArchive,
@@ -10,11 +11,13 @@ import {
   Forward,
   ImageOff,
   ListFilter,
+  ListTodo,
   LoaderCircle,
   Mail,
   MailOpen,
   Reply,
   ReplyAll,
+  SquarePen,
   Trash,
   TriangleAlert,
   UserPlus,
@@ -56,6 +59,14 @@ interface Props {
   companyNames: string[];
   /** Regola nuova per i messaggi di questo mittente (assente se il mittente è la casella stessa). */
   onCreateRule?: () => void;
+  /** Aggiunge il messaggio ai da fare. */
+  onAddTodo?: () => void;
+  /** Bozza: al posto di Rispondi e Inoltra si riprende a scriverla. */
+  onEditDraft?: () => void;
+  /** Tiene il messaggio aperto nella colonna accanto, per sceglierne un altro. */
+  onPin?: () => void;
+  /** Testo quando non c'è un messaggio aperto. */
+  emptyText?: string;
 }
 
 function attachmentIcon(a: Attachment) {
@@ -104,7 +115,7 @@ export function Reader(props: Props) {
           <div className="empty">
             <div>
               <Mail />
-              <div>Seleziona un messaggio</div>
+              <div>{props.emptyText ?? "Seleziona un messaggio"}</div>
             </div>
           </div>
         )}
@@ -196,30 +207,59 @@ export function Reader(props: Props) {
       </div>
 
       <div className="toolbar">
-        <button className="btn" onClick={() => props.onReply("reply")}>
-          <Reply />
-          Rispondi
-        </button>
-        <button className="btn" onClick={() => props.onReply("replyAll")}>
-          <ReplyAll />
-          Rispondi a tutti
-        </button>
-        <button className="btn" onClick={() => props.onReply("forward")}>
-          <Forward />
-          Inoltra
-        </button>
+        {props.onEditDraft ? (
+          <button className="btn btn-primary" onClick={props.onEditDraft} title="Riapri la bozza per finirla e inviarla">
+            <SquarePen />
+            Continua a scrivere
+          </button>
+        ) : (
+          <>
+            <button className="btn" onClick={() => props.onReply("reply")} title="Rispondi">
+              <Reply />
+              <span className="btn-label">Rispondi</span>
+            </button>
+            <button className="btn" onClick={() => props.onReply("replyAll")} title="Rispondi a tutti">
+              <ReplyAll />
+              <span className="btn-label">Rispondi a tutti</span>
+            </button>
+            <button className="btn" onClick={() => props.onReply("forward")} title="Inoltra">
+              <Forward />
+              <span className="btn-label">Inoltra</span>
+            </button>
+          </>
+        )}
         {props.addonButtons.map((entry) => (
           <button
             key={entry.key}
             className="btn"
             onClick={() => props.onAddonButton(entry)}
-            title={`Add-on ${entry.addon.manifest?.name ?? entry.addon.id}`}
+            title={`${entry.hook.title} · add-on ${entry.addon.manifest?.name ?? entry.addon.id}`}
           >
             <AddonIcon addon={entry.addon} />
-            {entry.hook.title}
+            <span className="btn-label">{entry.hook.title}</span>
           </button>
         ))}
         <span className="spacer" />
+        {props.onPin && (
+          <button
+            className="btn btn-ghost icon-btn"
+            onClick={props.onPin}
+            title="Affianca: tieni aperto questo messaggio accanto e scegline un altro"
+            aria-label="Affianca: tieni aperto questo messaggio accanto e scegline un altro"
+          >
+            <Columns2 />
+          </button>
+        )}
+        {props.onAddTodo && (
+          <button
+            className="btn btn-ghost icon-btn"
+            onClick={props.onAddTodo}
+            title="Aggiungi ai da fare"
+            aria-label="Aggiungi ai da fare"
+          >
+            <ListTodo />
+          </button>
+        )}
         {props.onCreateRule && (
           <button
             className="btn btn-ghost icon-btn"
@@ -247,9 +287,9 @@ export function Reader(props: Props) {
         >
           <Flag />
         </button>
-        <button className="btn btn-danger" onClick={props.onDelete}>
+        <button className="btn btn-danger" onClick={props.onDelete} title="Elimina">
           <Trash />
-          Elimina
+          <span className="btn-label">Elimina</span>
         </button>
       </div>
 

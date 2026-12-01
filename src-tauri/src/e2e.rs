@@ -142,6 +142,60 @@ async fn rules_claim_create_and_move() {
     let _ = c.session.logout().await;
 }
 
+#[tokio::test]
+async fn drafts_saved_found_and_replaced() {
+    if std::env::var_os("POSTAMON_E2E").is_none() {
+        return;
+    }
+    let acc = account();
+    let subject = format!("Bozza e2e {}", std::process::id());
+    let mut c = imap::connect(&acc, PASSWORD).await.unwrap();
+    let _ = c.session.create("Drafts").await;
+    let store = Store::in_memory().unwrap();
+    store.replace_folders(&acc.id, &imap::list_folders(&mut c).await.unwrap()).unwrap();
+    let drafts = store.folder_with_role(&acc.id, "drafts").unwrap().expect("cartella Bozze riconosciuta");
+
+    let mut input = crate::commands::Outgoing {
+        account_id: acc.id.clone(),
+        to: "Anna <anna@localhost>, luca@".into(),
+        cc: String::new(),
+        bcc: String::new(),
+        subject: subject.clone(),
+        body: "Prima versione".into(),
+        quote: String::new(),
+        signature_id: None,
+        attachments: Vec::new(),
+        in_reply_to: None,
+        references: None,
+        reply: None,
+        forward: None,
+        auto: None,
+    };
+    let files = vec![smtp::OutgoingFile { name: "misure.txt".into(), mime: "text/plain".into(), data: b"2,40 m".to_vec() }];
+    let (raw, id) = crate::commands::draft_raw(&acc, &input, None, files, false).unwrap();
+    // Cartella non aperta: si apre per cercarla.
+    let first = imap::append_find(&mut c, &drafts, &raw, "(\\Seen \\Draft)", &id).await.unwrap().expect("prima bozza ritrovata");
+
+    input.body = "Seconda versione".into();
+    let (raw2, id2) = crate::commands::draft_raw(&acc, &input, None, Vec::new(), false).unwrap();
+    // Cartella già aperta: il NOOP deve far vedere la nuova.
+    let second = imap::append_find(&mut c, &drafts, &raw2, "(\\Seen \\Draft)", &id2).await.unwrap().expect("seconda bozza ritrovata");
+    assert!(second > first);
+    imap::delete(&mut c, &drafts, first, None).await.unwrap();
+
+    imap::sync_folder(&mut c, &store, &acc.id, &drafts).await.unwrap();
+    let left: Vec<_> = store.list(&acc.id, &drafts, 500, 0).unwrap().into_iter().filter(|m| m.subject == subject).collect();
+    assert_eq!(left.iter().map(|m| m.uid).collect::<Vec<_>>(), [second], "resta solo la versione nuova");
+    assert!(left[0].seen, "una bozza non conta fra i da leggere");
+
+    let body = imap::fetch_body(&mut c, &drafts, second).await.unwrap();
+    let d = crate::commands::draft_compose(&acc, &body, crate::commands::MsgRef { folder: drafts.clone(), uid: second }).unwrap();
+    let back = serde_json::to_value(&d).unwrap();
+    assert_eq!(back["body"], "Seconda versione");
+    assert_eq!(back["to"], "Anna <anna@localhost>, luca@");
+    let _ = c.session.logout().await;
+}
+
 /// Prepara una cartella dati di prova con la casella del server di test e
 /// qualche messaggio realistico, per guardare l'interfaccia:
 /// POSTAMON_SEED=<cartella> cargo test seed_demo -- --nocapture

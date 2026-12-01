@@ -1,7 +1,19 @@
 import type { ReactNode } from "react";
-import { FolderInput, LoaderCircle, Puzzle, Send, ShieldAlert, Sparkles, SquarePen, Trash, TriangleAlert, X } from "lucide-react";
+import {
+  File,
+  FolderInput,
+  LoaderCircle,
+  Puzzle,
+  Send,
+  ShieldAlert,
+  Sparkles,
+  SquarePen,
+  Trash,
+  TriangleAlert,
+  X,
+} from "lucide-react";
 import { permissionText, type ClaudeAnswer, type ClaudeMessageBrief, type ClaudeRequest } from "../api";
-import { listDate } from "../format";
+import { fileSize, listDate } from "../format";
 
 interface Props {
   request: ClaudeRequest;
@@ -54,6 +66,8 @@ export function ClaudeRequestDialog({ request, total, busy, canEdit, onAnswer }:
   switch (request.kind) {
     case "send": {
       const d = request.detail.draft;
+      const files = request.detail.files ?? [];
+      const filesBytes = files.reduce((n, f) => n + f.size, 0);
       title = "Claude vuole inviare questo messaggio";
       content = (
         <>
@@ -66,6 +80,26 @@ export function ClaudeRequestDialog({ request, total, busy, canEdit, onAnswer }:
             <Field label="Firma" value={request.detail.signature ?? "nessuna"} />
           </div>
           <div className="claude-request-body selectable">{d.quote ? `${d.body}\n\n${d.quote}` : d.body}</div>
+          {files.length > 0 && (
+            <div className="compose-files">
+              <div className="attachments-head">
+                <span>
+                  {files.length === 1 ? "1 allegato" : `${files.length} allegati`}, {fileSize(filesBytes)}
+                </span>
+              </div>
+              {files.map((f) => (
+                <div className="chip" key={f.name} title={f.name}>
+                  <span className="chip-open">
+                    <File className="kind" />
+                    <span className="chip-text">
+                      <span className="chip-name">{f.name}</span>
+                      <span className="chip-size">{fileSize(f.size)}</span>
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </>
       );
       accept = { label: "Invia", icon: Send };
@@ -157,7 +191,8 @@ export function ClaudeRequestDialog({ request, total, busy, canEdit, onAnswer }:
           <h3>{title}</h3>
           <span className="tag">{clientText(request.client)}</span>
         </div>
-        {content}
+        {/* Scorre il contenuto, non la finestra: i pulsanti restano visibili anche con molti allegati. */}
+        <div className="claude-request-scroll">{content}</div>
         <div className="addons-foot">
           {total > 1 && <span className="claude-request-count">altre {total - 1} in attesa</span>}
           <span className="spacer" />

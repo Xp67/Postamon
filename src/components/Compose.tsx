@@ -7,6 +7,7 @@ import {
   File,
   LoaderCircle,
   Paperclip,
+  Save,
   Send,
   Signature as SignatureIcon,
   TriangleAlert,
@@ -17,8 +18,10 @@ import {
   errorText,
   type Account,
   type Attachment,
+  type DraftRef,
   type FileInfo,
   type MsgRef,
+  type Outgoing,
   type SendReport,
   type Signature,
 } from "../api";
@@ -42,19 +45,43 @@ export interface ComposeInit {
   forwardAttachments: Attachment[];
   /** File da allegare subito (percorsi), come quelli condivisi da Esplora risorse. */
   attachments?: string[];
+  /** Bozza da cui si riparte: va sostituita quando si salva e tolta quando parte. */
+  draft?: MsgRef | null;
+  /** Allegati che stanno già nella bozza. */
+  draftAttachments?: Attachment[];
+  /** Bozza di un inoltro. */
+  forwarded?: boolean;
 }
 
 interface Props {
   accounts: Account[];
   initial: ComposeInit;
   onClose: () => void;
-  onSent: (report: SendReport) => void;
+  /** Inviato; `draft` è la bozza da cui veniva, ora tolta da Bozze. */
+  onSent: (report: SendReport, draft: MsgRef | null) => void;
+  /** Salvato in Bozze (`saved` assente se il server non l'ha ritrovata); `previous` è la versione tolta. */
+  onDraftSaved: (saved: MsgRef | null, previous: MsgRef | null, closing: boolean) => void;
 }
+
+/** Quello che conta per sapere se ci sono modifiche da salvare. */
+interface Snapshot {
+  to: string;
+  cc: string;
+  bcc: string;
+  subject: string;
+  body: string;
+  quote: string;
+  signatureId: string | null;
+  files: string[];
+  draftFiles: number[];
+}
+
+const snapshotKey = (s: Snapshot) => JSON.stringify(s);
 
 /** Oltre questa soglia molti server dei destinatari rifiutano il messaggio. */
 const RECIPIENT_LIMIT = 20 * 1024 * 1024;
 
-export function Compose({ accounts, initial, onClose, onSent }: Props) {
+export function Compose({ accounts, initial, onClose, onSent, onDraftSaved }: Props) {
   const [accountId, setAccountId] = useState(initial.accountId);
   const [to, setTo] = useState(initial.to);
   const [cc, setCc] = useState(initial.cc);
@@ -63,12 +90,21 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
   const [subject, setSubject] = useState(initial.subject);
   const [body, setBody] = useState(initial.body);
   const [quote, setQuote] = useState(initial.quote);
+  const forwarded = initial.forward !== null || !!initial.forwarded;
   // Un inoltro si legge subito; in una risposta la citazione resta chiusa.
-  const [showQuote, setShowQuote] = useState(initial.forward !== null);
+  const [showQuote, setShowQuote] = useState(forwarded);
   const [signatureId, setSignatureId] = useState(initial.signatureId);
   const [signatureTouched, setSignatureTouched] = useState(false);
   const [signatures, setSignatures] = useState<Signature[] | null>(null);
   const [files, setFiles] = useState<FileInfo[]>([]);
+  // Bozza sul server: dopo ogni salvataggio gli allegati stanno lì dentro,
+  // compresi quelli del messaggio inoltrato.
+  const [draft, setDraft] = useState<MsgRef | null>(initial.draft ?? null);
+  const [draftFiles, setDraftFiles] = useState<Attachment[]>(initial.draftAttachments ?? []);
+  const [forward, setForward] = useState(initial.forward);
+  const [forwardFiles, setForwardFiles] = useState(initial.forwardAttachments);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [askSubject, setAskSubject] = useState(false);
@@ -103,7 +139,7 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
   }, [body, quote, showQuote]);
 
   // Cambiando casella si passa alla sua firma, se non è stata scelta a mano.
-  const replying = initial.reply !== null || initial.forward !== null;
+  const replying = initial.reply !== null || forwarded;
   const changeAccount = (id: string) => {
     setAccountId(id);
     const acc = accounts.find((a) => a.id === id);
@@ -150,25 +186,93 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
   };
 
   const totalSize = useMemo(
-    () => files.reduce((s, f) => s + f.size, 0) + initial.forwardAttachments.reduce((s, a) => s + a.size, 0),
-    [files, initial.forwardAttachments],
+    () => [...files, ...forwardFiles, ...draftFiles].reduce((s, f) => s + f.size, 0),
+    [files, forwardFiles, draftFiles],
   );
 
-  const dirty =
-    to !== initial.to ||
-    cc !== initial.cc ||
-    subject !== initial.subject ||
-    body !== initial.body ||
-    quote !== initial.quote ||
-    files.length > 0;
+  const snapshot: Snapshot = {
+    to,
+    cc,
+    bcc,
+    subject,
+    body,
+    quote,
+    signatureId,
+    files: files.map((f) => f.path),
+    draftFiles: draftFiles.map((a) => a.index),
+  };
+  // Com'era all'apertura o all'ultimo salvataggio. I file condivisi da Esplora
+  // risorse contano già come modifica: senza salvarli si perderebbero.
+  const [saved, setSaved] = useState(() =>
+    snapshotKey({
+      to: initial.to,
+      cc: initial.cc,
+      bcc: initial.bcc,
+      subject: initial.subject,
+      body: initial.body,
+      quote: initial.quote,
+      signatureId: initial.signatureId,
+      files: [],
+      draftFiles: (initial.draftAttachments ?? []).map((a) => a.index),
+    }),
+  );
+  const dirty = snapshotKey(snapshot) !== saved;
 
   const close = () => {
     if (dirty && !askDiscard) setAskDiscard(true);
     else onClose();
   };
 
+  const outgoing = (): Outgoing => ({
+    accountId,
+    to,
+    cc,
+    bcc,
+    subject,
+    body,
+    quote,
+    // Una firma eliminata intanto non si manda; a elenco non ancora
+    // arrivato decide il motore.
+    signatureId: signatures === null ? signatureId : (signature?.id ?? null),
+    attachments: files.map((f) => f.path),
+    inReplyTo: initial.inReplyTo,
+    references: initial.references,
+    reply: initial.reply,
+    forward,
+  });
+  const draftRef = (): DraftRef | null => draft && { ...draft, keep: draftFiles.map((a) => a.index) };
+
+  const saveDraft = async (closing: boolean) => {
+    if (savingDraft || sending) return;
+    setSavingDraft(true);
+    setError("");
+    try {
+      const previous = draft;
+      const result = await api.saveDraft(outgoing(), draftRef(), forwarded);
+      if (result.draft) {
+        // Da qui in poi gli allegati stanno nella bozza salvata.
+        setDraft(result.draft);
+        setDraftFiles(result.attachments);
+        setFiles([]);
+        setForward(null);
+        setForwardFiles([]);
+        setSaved(snapshotKey({ ...snapshot, files: [], draftFiles: result.attachments.map((a) => a.index) }));
+      } else {
+        setSaved(snapshotKey(snapshot));
+      }
+      setSavedAt(new Date());
+      setAskDiscard(false);
+      onDraftSaved(result.draft, result.draft ? previous : null, closing);
+      if (closing) onClose();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
   const send = async () => {
-    if (sending) return;
+    if (sending || savingDraft) return;
     if (!subject.trim() && !askSubject) {
       setAskSubject(true);
       return;
@@ -176,24 +280,8 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
     setSending(true);
     setError("");
     try {
-      const report = await api.send({
-        accountId,
-        to,
-        cc,
-        bcc,
-        subject,
-        body,
-        quote,
-        // Una firma eliminata intanto non si manda; a elenco non ancora
-        // arrivato decide il motore.
-        signatureId: signatures === null ? signatureId : (signature?.id ?? null),
-        attachments: files.map((f) => f.path),
-        inReplyTo: initial.inReplyTo,
-        references: initial.references,
-        reply: initial.reply,
-        forward: initial.forward,
-      });
-      onSent(report);
+      const report = await api.send(outgoing(), draftRef());
+      onSent(report, draft);
     } catch (e) {
       setError(errorText(e));
       setSending(false);
@@ -204,19 +292,25 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
     if (e.key === "Enter" && e.ctrlKey) {
       e.preventDefault();
       void send();
+    } else if (e.key.toLowerCase() === "s" && e.ctrlKey) {
+      e.preventDefault();
+      void saveDraft(false);
     } else if (e.key === "Escape") {
       e.preventDefault();
       close();
     }
   };
 
-  const title = initial.reply ? "Risposta" : initial.forward ? "Inoltro" : "Nuovo messaggio";
+  const title = initial.reply ? "Risposta" : forwarded ? "Inoltro" : "Nuovo messaggio";
 
   return (
     <div className="overlay">
       <div className="dialog compose" onKeyDown={onKey} style={{ position: "relative" }}>
         <div className="dialog-head">
-          <h3>{title}</h3>
+          <h3>
+            {title}
+            {draft && <span className="compose-draft-tag">Bozza</span>}
+          </h3>
           <button className="btn btn-ghost icon-btn" onClick={close} aria-label="Chiudi">
             <X />
           </button>
@@ -298,7 +392,7 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
               <button className="compose-quote-head" onClick={() => setShowQuote(!showQuote)} aria-expanded={showQuote}>
                 {showQuote ? <ChevronDown /> : <ChevronRight />}
                 <span className="compose-quote-title">
-                  {initial.forward ? "Messaggio inoltrato" : "Messaggio originale"}
+                  {forwarded ? "Messaggio inoltrato" : "Messaggio originale"}
                 </span>
                 {!showQuote && <span className="compose-quote-peek">{quote.split("\n")[0]}</span>}
               </button>
@@ -316,9 +410,9 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
           )}
         </div>
 
-        {(files.length > 0 || initial.forwardAttachments.length > 0) && (
+        {(files.length > 0 || forwardFiles.length > 0 || draftFiles.length > 0) && (
           <div className="compose-files">
-            {initial.forwardAttachments.map((a) => (
+            {forwardFiles.map((a) => (
               <div className="chip" key={`fw-${a.index}`} title="Allegato del messaggio inoltrato">
                 <span className="chip-open">
                   <File className="kind" />
@@ -327,6 +421,24 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
                     <span className="chip-size">{fileSize(a.size)}</span>
                   </span>
                 </span>
+              </div>
+            ))}
+            {draftFiles.map((a) => (
+              <div className="chip" key={`bz-${a.index}`}>
+                <span className="chip-open">
+                  <File className="kind" />
+                  <span className="chip-text">
+                    <span className="chip-name">{a.name}</span>
+                    <span className="chip-size">{fileSize(a.size)}</span>
+                  </span>
+                </span>
+                <button
+                  className="btn btn-ghost icon-btn"
+                  aria-label={`Togli ${a.name}`}
+                  onClick={() => setDraftFiles(draftFiles.filter((x) => x.index !== a.index))}
+                >
+                  <X />
+                </button>
               </div>
             ))}
             {files.map((f) => (
@@ -366,10 +478,14 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
           <div className="compose-warning">
             <TriangleAlert />
             <span className="grow" style={{ flex: 1 }}>
-              Il messaggio non è stato inviato. Vuoi scartarlo?
+              {draft ? "Le modifiche alla bozza non sono salvate." : "Il messaggio non è stato inviato."}
             </span>
-            <button className="btn btn-small btn-danger" onClick={onClose}>
-              Scarta
+            <button className="btn btn-small btn-primary" onClick={() => void saveDraft(true)} disabled={savingDraft}>
+              {savingDraft ? <LoaderCircle className="spin" /> : <Save />}
+              Salva in Bozze
+            </button>
+            <button className="btn btn-small btn-danger" onClick={onClose} disabled={savingDraft}>
+              {draft ? "Scarta le modifiche" : "Scarta"}
             </button>
             <button className="btn btn-small" onClick={() => setAskDiscard(false)}>
               Continua a scrivere
@@ -391,7 +507,21 @@ export function Compose({ accounts, initial, onClose, onSent }: Props) {
             <Paperclip />
             Allega
           </button>
+          <button
+            className="btn"
+            onClick={() => void saveDraft(false)}
+            disabled={sending || savingDraft}
+            title="Salva nella cartella Bozze (Ctrl+S)"
+          >
+            {savingDraft ? <LoaderCircle className="spin" /> : <Save />}
+            {savingDraft ? "Salvataggio…" : "Salva bozza"}
+          </button>
           <span className="grow" />
+          {savedAt && !dirty && (
+            <span className="compose-saved">
+              Salvata in Bozze alle {savedAt.toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" })}
+            </span>
+          )}
         </div>
 
         {dragging && <div className="drop-hint">Rilascia qui i file da allegare</div>}

@@ -106,6 +106,13 @@ pub fn definitions() -> Value {
         "reply_to_folder": { "type": "string", "description": "Per rispondere: cartella del messaggio originale." },
         "reply_to_uid": { "type": "integer", "description": "Per rispondere: uid del messaggio originale." },
         "reply_all": { "type": "boolean", "description": "Rispondi a tutti (mittente e destinatari dell'originale)." },
+        "attachments": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "File da allegare: percorsi completi sul PC, per esempio C:\\Users\\nome\\Desktop\\offerta.pdf. \
+                            Ogni file deve esistere. Molti server rifiutano messaggi oltre i 20 MB: se sono di più, \
+                            dividili in più messaggi."
+        },
     });
     json!([
         tool(
@@ -180,7 +187,7 @@ pub fn definitions() -> Value {
             "Prepara un messaggio",
             "Apre in Postamon la finestra di scrittura già compilata: l'utente rivede il messaggio e lo invia lui. \
              Per una risposta indica reply_to_folder e reply_to_uid: destinatari, oggetto, citazione e firma \
-             vengono dal messaggio originale.",
+             vengono dal messaggio originale. I file in attachments arrivano già allegati.",
             email.clone(),
             &[],
             Kind::Write,
@@ -189,7 +196,8 @@ pub fn definitions() -> Value {
             "send_email",
             "Invia un messaggio",
             "Invia un messaggio dopo la conferma dell'utente in Postamon, dove lo vede per intero e può anche \
-             modificarlo. Firma e citazione le aggiunge Postamon. Se l'utente non risponde entro un minuto ricevi \
+             modificarlo, allegati compresi (attachments). Firma e citazione le aggiunge Postamon. Se l'utente \
+             non risponde entro un minuto ricevi \
              il numero della richiesta: l'esito si legge con request_status.",
             email,
             &["body"],
@@ -330,6 +338,41 @@ fn uid_arg(args: &Value, key: &str) -> Result<u32> {
     number(args, key)
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| anyhow!("Manca il numero del messaggio ({key})"))
+}
+
+/// File da allegare (`attachments`): percorsi completi di file che esistono, senza doppioni.
+fn attachments_arg(args: &Value) -> Result<Vec<String>> {
+    let Some(list) = args.get("attachments") else {
+        return Ok(Vec::new());
+    };
+    let list = list.as_array().ok_or_else(|| anyhow!("attachments deve essere un elenco di percorsi"))?;
+    let mut files: Vec<String> = Vec::new();
+    for v in list {
+        let path = v.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("Allegato non valido: {v}"))?;
+        let p = std::path::Path::new(path);
+        if !p.is_absolute() {
+            bail!("Allegato con percorso incompleto: {path} (serve il percorso intero, per esempio C:\\...)");
+        }
+        if !p.is_file() {
+            bail!("Allegato che non esiste: {path}");
+        }
+        if !files.iter().any(|f| f.eq_ignore_ascii_case(path)) {
+            files.push(path.to_string());
+        }
+    }
+    Ok(files)
+}
+
+/// Nome e dimensione degli allegati, per la conferma.
+fn attachment_brief(files: &[String]) -> Vec<Value> {
+    files
+        .iter()
+        .map(|f| {
+            let p = std::path::Path::new(f);
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.clone());
+            json!({ "name": name, "size": std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) })
+        })
+        .collect()
 }
 
 fn uids_arg(args: &Value) -> Result<Vec<u32>> {
@@ -590,6 +633,8 @@ struct Draft {
     reply: Option<MsgRef>,
     forward: Option<MsgRef>,
     forward_attachments: Vec<Attachment>,
+    /// File da allegare (percorsi), come quelli condivisi da Esplora risorse.
+    attachments: Vec<String>,
 }
 
 async fn draft(state: &Arc<AppState>, args: &Value) -> Result<(Account, Draft)> {
@@ -618,6 +663,7 @@ async fn draft(state: &Arc<AppState>, args: &Value) -> Result<(Account, Draft)> 
                 reply: c.reply,
                 forward: None,
                 forward_attachments: Vec::new(),
+                attachments: Vec::new(),
             }
         }
         None => Draft {
@@ -634,6 +680,7 @@ async fn draft(state: &Arc<AppState>, args: &Value) -> Result<(Account, Draft)> 
             reply: None,
             forward: None,
             forward_attachments: Vec::new(),
+            attachments: Vec::new(),
         },
     };
     for (key, slot) in [("to", &mut d.to), ("cc", &mut d.cc), ("bcc", &mut d.bcc), ("subject", &mut d.subject)] {
@@ -641,6 +688,7 @@ async fn draft(state: &Arc<AppState>, args: &Value) -> Result<(Account, Draft)> 
             *slot = value.to_string();
         }
     }
+    d.attachments = attachments_arg(args)?;
     Ok((acc, d))
 }
 
@@ -665,7 +713,12 @@ async fn send_email(app: &AppHandle, state: &Arc<AppState>, client: &str, args: 
         bail!("Manca l'oggetto (subject)");
     }
     let signature = d.signature_id.as_deref().and_then(|id| state.signatures.get(id)).map(|s| s.name);
-    let detail = json!({ "from": person(&acc.name, &acc.email), "signature": signature, "draft": d });
+    let detail = json!({
+        "from": person(&acc.name, &acc.email),
+        "signature": signature,
+        "files": attachment_brief(&d.attachments),
+        "draft": d,
+    });
     let (app2, state2) = (app.clone(), state.clone());
     let action: Action = Box::new(move || {
         async move {
@@ -678,7 +731,7 @@ async fn send_email(app: &AppHandle, state: &Arc<AppState>, client: &str, args: 
                 body: d.body,
                 quote: d.quote,
                 signature_id: d.signature_id,
-                attachments: Vec::new(),
+                attachments: d.attachments,
                 in_reply_to: d.in_reply_to,
                 references: d.references,
                 reply: d.reply,
@@ -984,6 +1037,26 @@ mod tests {
         assert!(uids_arg(&json!({ "uids": [] })).is_err());
         assert!(uids_arg(&json!({ "uids": [-1] })).is_err());
         assert_eq!(limit_arg(&json!({ "limit": 1000 })), 100);
+    }
+
+    #[test]
+    fn reads_attachment_paths() {
+        let dir = std::env::temp_dir().join(format!("postamon-allegati-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("Scheda 107.pdf");
+        std::fs::write(&a, b"%PDF").unwrap();
+        let a = a.to_string_lossy().into_owned();
+
+        assert!(attachments_arg(&json!({})).unwrap().is_empty());
+        // Doppioni (anche con maiuscole diverse) tolti, spazi attorno ignorati.
+        let got = attachments_arg(&json!({ "attachments": [a, format!(" {} ", a.to_uppercase())] })).unwrap();
+        assert_eq!(got, vec![a.clone()]);
+        assert_eq!(attachment_brief(&got), vec![json!({ "name": "Scheda 107.pdf", "size": 4 })]);
+        assert!(attachments_arg(&json!({ "attachments": ["Scheda 107.pdf"] })).is_err(), "percorso incompleto");
+        let missing = dir.join("manca.pdf").to_string_lossy().into_owned();
+        assert!(attachments_arg(&json!({ "attachments": [missing] })).is_err());
+        assert!(attachments_arg(&json!({ "attachments": a })).is_err(), "non è un elenco");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -356,6 +356,38 @@ pub fn original(raw: &[u8]) -> Result<Original> {
     })
 }
 
+/// Una bozza riaperta: lo stato salvato da Postamon (JSON, se c'è) e i campi
+/// che valgono per le bozze degli altri programmi.
+pub struct DraftParts {
+    pub state: Option<Vec<u8>>,
+    pub subject: String,
+    pub to: Vec<(String, String)>,
+    pub cc: Vec<(String, String)>,
+    pub bcc: Vec<(String, String)>,
+    pub text: String,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+}
+
+pub fn draft_parts(raw: &[u8]) -> Result<DraftParts> {
+    let msg = parse(raw)?;
+    let state = msg.header_raw(crate::smtp::DRAFT_HEADER).and_then(|v| {
+        let compact: String = v.split_whitespace().collect();
+        base64::engine::general_purpose::STANDARD.decode(compact).ok()
+    });
+    let o = original(raw)?;
+    Ok(DraftParts {
+        state,
+        subject: o.subject,
+        to: o.to,
+        cc: o.cc,
+        bcc: people(msg.bcc()),
+        text: o.text.trim_end().to_string(),
+        in_reply_to: msg.in_reply_to().as_text().map(|id| format!("<{}>", id.trim_matches(['<', '>']))),
+        references: o.references,
+    })
+}
+
 fn italian_date(d: &mail_parser::DateTime) -> String {
     const MONTHS: [&str; 12] = [
         "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre",

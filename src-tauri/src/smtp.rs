@@ -55,6 +55,36 @@ text_header!(AutoSubmitted, "Auto-Submitted");
 text_header!(AutoResponseSuppress, "X-Auto-Response-Suppress");
 text_header!(PostamonForwarded, "X-Postamon-Forwarded");
 
+/// Intestazione delle bozze con lo stato della finestra di scrittura.
+pub const DRAFT_HEADER: &str = "X-Postamon-Draft";
+
+/// Stato della bozza in base64, spezzato su più righe: un'intestazione deve
+/// stare sotto le 998 lettere per riga e il testo di un messaggio è più lungo.
+#[derive(Clone)]
+struct DraftState(String);
+
+impl Header for DraftState {
+    fn name() -> HeaderName {
+        HeaderName::new_from_ascii_str(DRAFT_HEADER)
+    }
+
+    fn parse(s: &str) -> std::result::Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self(s.split_whitespace().collect()))
+    }
+
+    fn display(&self) -> HeaderValue {
+        // Solo lettere del base64: si può piegare a mano senza codifiche.
+        let folded = self
+            .0
+            .as_bytes()
+            .chunks(76)
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect::<Vec<_>>()
+            .join("\r\n ");
+        HeaderValue::dangerous_new_pre_encoded(Self::name(), self.0.clone(), folded)
+    }
+}
+
 pub struct Draft<'a> {
     pub to: &'a str,
     pub cc: &'a str,
@@ -72,15 +102,42 @@ pub struct Draft<'a> {
 }
 
 pub fn build(acc: &Account, draft: Draft<'_>) -> Result<Message> {
-    let to = parse_recipients(draft.to)?;
-    let cc = parse_recipients(draft.cc)?;
-    let bcc = parse_recipients(draft.bcc)?;
-    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+    build_message(acc, draft, None)
+}
+
+/// Bozza da salvare nella cartella Bozze: può non avere ancora destinatari (o
+/// averne di scritti a metà, che restano solo in `state`), tiene il Ccn e porta
+/// lo stato della finestra di scrittura. Restituisce anche il suo Message-ID,
+/// con cui la si ritrova sul server.
+pub fn build_draft(acc: &Account, draft: Draft<'_>, state: &str) -> Result<(Message, String)> {
+    let domain = acc.email.rsplit_once('@').map(|(_, d)| d).unwrap_or("postamon.local");
+    let mut bytes = [0u8; 12];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("{e}"))?;
+    let id = format!("<{}.bozza@{domain}>", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let message = build_message(acc, draft, Some((state, &id)))?;
+    Ok((message, id))
+}
+
+fn build_message(acc: &Account, draft: Draft<'_>, saved: Option<(&str, &str)>) -> Result<Message> {
+    let recipients = |s: &str| if saved.is_some() { Ok(valid_recipients(s)) } else { parse_recipients(s) };
+    let to = recipients(draft.to)?;
+    let cc = recipients(draft.cc)?;
+    let bcc = recipients(draft.bcc)?;
+    if saved.is_none() && to.is_empty() && cc.is_empty() && bcc.is_empty() {
         bail!("Manca il destinatario");
     }
     let name = Some(acc.name.trim().to_string()).filter(|n| !n.is_empty());
-    let from = Mailbox::new(name, acc.email.parse().context("indirizzo del mittente non valido")?);
+    let address: lettre::Address = acc.email.parse().context("indirizzo del mittente non valido")?;
+    let from = Mailbox::new(name, address.clone());
     let mut b = Message::builder().from(from).subject(draft.subject.trim()).user_agent("Postamon".into());
+    if let Some((state, id)) = saved {
+        // Una bozza non parte: la busta serve solo a lettre, che la vuole sempre.
+        b = b
+            .keep_bcc()
+            .message_id(Some(id.to_string()))
+            .header(DraftState(state.to_string()))
+            .envelope(lettre::address::Envelope::new(Some(address.clone()), vec![address])?);
+    }
     for m in to {
         b = b.to(m);
     }
@@ -155,6 +212,13 @@ pub fn build(acc: &Account, draft: Draft<'_>) -> Result<Message> {
 /// Divide "Mario <m@x.it>, \"Rossi, Anna\" <a@x.it>; b@x.it" sulle virgole e
 /// sui punti e virgola che non stanno fra virgolette o fra < >.
 pub fn parse_recipients(input: &str) -> Result<Vec<Mailbox>> {
+    split_recipients(input)
+        .iter()
+        .map(|s| s.parse::<Mailbox>().map_err(|_| anyhow!("Indirizzo non valido: {s}")))
+        .collect()
+}
+
+fn split_recipients(input: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut current = String::new();
     let (mut quoted, mut angle) = (false, false);
@@ -172,12 +236,12 @@ pub fn parse_recipients(input: &str) -> Result<Vec<Mailbox>> {
         current.push(c);
     }
     items.push(current);
-    items
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<Mailbox>().map_err(|_| anyhow!("Indirizzo non valido: {s}")))
-        .collect()
+    items.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Gli indirizzi già completi di un campo, saltando quelli scritti a metà.
+fn valid_recipients(input: &str) -> Vec<Mailbox> {
+    split_recipients(input).iter().filter_map(|s| s.parse::<Mailbox>().ok()).collect()
 }
 
 /// Versione HTML del testo scritto: stesse righe, link cliccabili, righe

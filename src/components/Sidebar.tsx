@@ -7,6 +7,7 @@ import {
   Folder as FolderIcon,
   Inbox,
   ListFilter,
+  ListTodo,
   LoaderCircle,
   MailCheck,
   MessagesSquare,
@@ -14,11 +15,12 @@ import {
   Send,
   ShieldAlert,
   Signature,
+  Signpost,
   Trash,
   TriangleAlert,
   X,
 } from "lucide-react";
-import type { Account, Folder, FolderRole, MailRules } from "../api";
+import type { Account, Folder, FolderRole, MailRules, TodoCount } from "../api";
 import { parseLocal, shortStamp, shownReply } from "../rules";
 import { AddonIcon, type AddonEntry } from "./AddonFrame";
 import type { RulesTab } from "./RulesDialog";
@@ -46,6 +48,13 @@ interface Props {
   onOpenChat: () => void;
   contactsActive: boolean;
   onOpenContacts: () => void;
+  /** Sezione Jev: domande a TypeSafe sulla posta in arrivo. */
+  jevActive: boolean;
+  onOpenJev: () => void;
+  /** Da fare della casella. */
+  todoActive: boolean;
+  todoCount: TodoCount | undefined;
+  onOpenTodo: () => void;
   onEditSignature: (account: Account) => void;
   /** Regole e risposte della casella, per ricordare quando una risposta automatica è attiva. */
   rules: MailRules | undefined;
@@ -73,6 +82,11 @@ export function Sidebar({
   onOpenChat,
   contactsActive,
   onOpenContacts,
+  jevActive,
+  onOpenJev,
+  todoActive,
+  todoCount,
+  onOpenTodo,
   onEditSignature,
   rules,
   onOpenRules,
@@ -197,6 +211,21 @@ export function Sidebar({
         <span className="folder-label">Rubrica</span>
       </button>
 
+      <button
+        className={`folder ${todoActive ? "active" : ""}`}
+        onClick={onOpenTodo}
+        title={todoCount?.due ? `${todoCount.due} in scadenza oggi o già scaduti` : undefined}
+      >
+        <ListTodo />
+        <span className="folder-label">Da fare</span>
+        {(todoCount?.open ?? 0) > 0 && <span className={`count ${todoCount?.due ? "count-due" : ""}`}>{todoCount?.open}</span>}
+      </button>
+
+      <button className={`folder ${jevActive ? "active" : ""}`} onClick={onOpenJev} title="Domande a Jev di TypeSafe sulla posta in arrivo">
+        <Signpost />
+        <span className="folder-label">Jev</span>
+      </button>
+
       {addonViews.length > 0 && (
         <>
           <div className="sidebar-section">Add-on</div>
@@ -217,7 +246,8 @@ export function Sidebar({
       <div className="sidebar-section">Posta</div>
       {folders.map((f) => {
         const Icon = (f.role && ROLE_ICONS[f.role]) || FolderIcon;
-        const active = !chatActive && !contactsActive && activeAddon === null && folder === f.name;
+        const active =
+          !chatActive && !contactsActive && !jevActive && !todoActive && activeAddon === null && folder === f.name;
         const showCount = f.unseen > 0 && f.role !== "sent" && f.role !== "trash" && f.role !== "junk";
         return (
           <button

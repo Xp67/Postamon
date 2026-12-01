@@ -22,6 +22,17 @@ delle caselle aziendali, senza il resto di Outlook.
 - **Scrittura**: nuovo messaggio, rispondi, rispondi a tutti, inoltra (con gli allegati originali), Cc e Ccn,
   allegati da pulsante o trascinandoli sulla finestra, suggerimento degli indirizzi già visti. Dopo l'invio la
   copia va in "Posta inviata".
+- **Bozze**: "Salva bozza" (o `Ctrl+S`) mette il messaggio nella cartella Bozze del server, che si crea se manca;
+  chiudendo un messaggio non inviato si può salvarlo in Bozze, scartarlo o continuare. Ogni salvataggio sostituisce
+  la versione di prima, con gli allegati (quelli scelti sul PC e quelli dell'inoltro) dentro la bozza. In Bozze
+  "Continua a scrivere" (o il doppio clic sulla riga) la riapre com'era: destinatari anche scritti a metà, Ccn,
+  firma, citazione e risposta a cui appartiene stanno nell'intestazione `X-Postamon-Draft` (JSON in base64, su più
+  righe), quindi tornano anche da un altro PC. Le bozze di Outlook si riaprono col loro testo, firma compresa, e
+  i loro allegati. Inviata, la bozza si toglie da Bozze (per sempre, non nel cestino).
+- **Due messaggi affiancati**: l'icona a due colonne sul messaggio aperto lo sposta in una colonna a destra;
+  dall'elenco se ne apre un altro accanto, che si cambia a ogni clic mentre quello a destra resta (anche cambiando
+  cartella o casella: la sua intestazione dice da dove viene). Nell'elenco la sua riga ha un segno a destra. Ha
+  tutti i comandi di un messaggio aperto; con le colonne strette i pulsanti restano solo con l'icona.
 - **Firme** (menu della casella → Firme): un elenco di firme con nome, come in Outlook, scritte in un editor
   visuale (carattere, dimensione, colori, link, immagini dal PC o incollate, colonne logo + recapiti, linea) o
   direttamente in HTML. Per ogni casella si sceglie la firma dei messaggi nuovi e quella di risposte e inoltri;
@@ -80,6 +91,52 @@ delle caselle aziendali, senza il resto di Outlook.
   inoltri portano `X-Postamon-Forwarded` per non girare in tondo. Inoltri e risposte hanno la copia in Posta
   inviata; il **Registro** dice che cosa è stato fatto a quale messaggio. Le regole stanno in `rules.json`, una
   voce per casella.
+- **Jev** (voce «Jev» nella barra laterale): domande a risposta chiusa a Jev di TypeSafe AI su ogni messaggio
+  che arriva in Posta in arrivo, per smistarlo. Tre tipi: scelta fra più risposte, sì o no, punteggio su una
+  scala. Per ogni risposta si sceglie che cosa fa Postamon: spostare in una cartella, segnare come letto,
+  contrassegnare (mai cestino né inoltro). L'azione parte solo se Jev è sicuro almeno quanto la **soglia** della
+  domanda; sotto, il messaggio resta dov'è. Le domande girano nel giro delle regole, dopo di loro: se una regola
+  ha già spostato o cestinato il messaggio Jev non si chiama. Una chiamata per messaggio con tutte le domande
+  accese; a TypeSafe vanno mittente, destinatari, oggetto, se ci sono allegati e il testo nuovo (senza
+  citazioni, al massimo 6.000 caratteri). Ogni messaggio si chiede **una volta sola**: quelli a cui Jev ha già
+  risposto (dalla posta in arrivo o da una prova) sono segnati nella tabella `jev_asked` e non si richiedono più,
+  nemmeno se restano in Posta in arrivo o se si svuotano i risultati. **Prova** fa tutte le domande accese più
+  quella aperta, anche non salvate, sugli ultimi 10/25/50 messaggi di Posta in arrivo non ancora visti, senza
+  spostare niente né creare da fare: i **Risultati** mostrano risposta, sicurezza, probabilità e costo, e le
+  prove si applicano da lì. Prove ripetute scorrono così tutta Posta in arrivo, lasciando solo le incerte.
+  La chiave di TypeSafe sta nella Gestione credenziali di Windows («Postamon» /
+  «TypeSafe API»; Postamon Dev usa la sua o, finché non ce l'ha, legge quella dell'installato). Le domande stanno
+  in `jev.json`, i risultati nella tabella `jev_log` dell'archivio. Il formato della richiesta (`POST
+  https://api.typesafe.ai/v1/systemone`, `{ model, state, questions }`) viene dai client della comunità: la
+  lettura delle risposte tollera i campi che mancano, e «Prova la chiave» fa una chiamata vera per verificarlo.
+  `POSTAMON_JEV_URL` (solo build di sviluppo) manda le chiamate a un altro indirizzo.
+  - **Resta in Posta in arrivo se incerto**: con la spunta sulla domanda, se Jev non è sicuro di quella
+    domanda (o non risponde) il messaggio non si sposta e non si segna come letto, anche se un'altra domanda
+    sicura lo sposterebbe; contrassegno e da fare delle risposte sicure valgono comunque. Nei risultati compare
+    «Resta in Posta in arrivo: Jev non è sicuro di…».
+  - **Avvisi**: un messaggio che Jev sposta in un'altra cartella lasciandolo da leggere si annuncia lo stesso
+    («oggetto · in «Archivio»»); quelli segnati come letti o finiti in Posta indesiderata no. Per i messaggi
+    spostati dalle regole resta com'era: non si annunciano.
+  - **Reazione per chi è in rubrica**: ogni risposta può avere una reazione diversa quando il mittente è nella
+    rubrica (di solito più morbida), e ogni domanda una soglia diversa per loro (di solito più alta). A Jev il
+    mittente arriva con «(è nella rubrica)».
+  - **Da fare da Jev**: l'azione «Aggiungi ai da fare» crea un da fare dalla mail. Scadenza (giorni dall'arrivo)
+    e inizio del titolo stanno sulle risposte e valgono anche se il da fare lo crea un'altra domanda: la scadenza
+    più vicina vince, il titolo lo dà la prima. Jev non scrive testo, quindi «che cosa» ed «entro quando» sono
+    domande a scelta. Niente da fare per una mail finita in Posta indesiderata.
+  - **Domande consigliate** (un pulsante), per tenere vuota Posta in arrivo: «Spam e pubblicità» (spam → Posta
+    indesiderata e pubblicità → Promozioni, già letti; offerte con dati pensati per te → Offerte; posta normale →
+    Archivio, da leggere; con chi è in rubrica soglia 90% e spam e pubblicità in Promozioni da leggere) più «Da
+    fare: c'è qualcosa?», «Da fare: che cosa» (inizio del titolo) e «Da fare: entro quando» (scadenza). «Spam e
+    pubblicità» e «Da fare: c'è qualcosa?» hanno la spunta «resta in Posta in arrivo se incerto», così lì restano
+    solo le mail incerte. Crea le cartelle Promozioni, Offerte e Archivio se mancano (l'archivio della casella, se
+    c'è, va bene); premuto di nuovo rifà le domande con lo stesso nome invece di raddoppiarle.
+- **Da fare** (voce «Da fare» nella barra laterale, col numero di quelli aperti, giallo se qualcuno scade oggi o
+  è scaduto): elenco per scadenza (scaduti, oggi, domani, entro una settimana, più avanti, senza scadenza) e
+  fatti. Si aggiungono a mano, dal pulsante sul messaggio aperto o da Jev; da una mail il titolo è l'oggetto
+  senza «R:»/«I:», le note l'inizio del testo nuovo. Il pulsante con la busta riapre la mail, ritrovata dal
+  Message-ID anche dopo uno spostamento. Stanno nella tabella `todos` dell'archivio, una casella per volta, e
+  restano anche se la casella si toglie e si rimette.
 - **Barra del titolo nel colore dell'app** (Windows 11): la barra di Windows prende il grigio-azzurro della
   fascia in alto, così a finestra ingrandita non c'è stacco; pulsanti, aggancio ai bordi e doppio clic restano
   quelli di sistema. Su Windows 10 resta la barra normale.
@@ -110,7 +167,7 @@ delle caselle aziendali, senza il resto di Outlook.
   eseguibili", provato il 10/11/2026 su Windows 11 25H2).
 
 Scorciatoie: `Ctrl+N` nuovo messaggio, `F5` aggiorna, frecce su/giù nell'elenco, `Canc` elimina,
-`Ctrl+Invio` invia, `Esc` chiude la finestra di scrittura.
+`Ctrl+Invio` invia, `Ctrl+S` salva in Bozze, `Esc` chiude la finestra di scrittura.
 
 ## Installazione e aggiornamenti
 
@@ -261,6 +318,8 @@ POSTAMON_DATA_DIR=<cartella> npm run app            # (dalla radice) Postamon De
 | `src-tauri/src/store.rs` | archivio locale SQLite, rubrica compresa |
 | `src-tauri/src/outlook.rs`, `outlook.ps1`, `outlook-rules.ps1` | lettura di rubrica e regole di Outlook (COM via PowerShell) e sua chiusura |
 | `src-tauri/src/rules.rs` | regole e risposte automatiche: condizioni, situazioni, applicazione alla posta in arrivo |
+| `src-tauri/src/jev/` | Jev di TypeSafe: domande, chiave, chiamate all'API, prove e risultati |
+| `src-tauri/src/todos.rs` | da fare: creazione da una mail, scadenze, comandi |
 | `src-tauri/src/accounts.rs` | caselle e password |
 | `src-tauri/src/sync.rs` | controllo periodico e notifiche |
 | `src-tauri/src/update.rs` | aggiornamenti automatici dal server della chat |
