@@ -62,7 +62,7 @@ fn tool(name: &str, title: &str, description: &str, properties: Value, required:
             "readOnlyHint": kind == Kind::Read,
             "destructiveHint": kind == Kind::Destructive,
             "idempotentHint": kind == Kind::Read,
-            "openWorldHint": name == "send_email",
+            "openWorldHint": name == "send_email" || name == "send_draft",
         },
     })
 }
@@ -105,7 +105,7 @@ pub fn definitions() -> Value {
         "body": { "type": "string", "description": "Testo nuovo, senza firma né citazione: le aggiunge Postamon." },
         "reply_to_folder": { "type": "string", "description": "Per rispondere: cartella del messaggio originale." },
         "reply_to_uid": { "type": "integer", "description": "Per rispondere: uid del messaggio originale." },
-        "reply_all": { "type": "boolean", "description": "Rispondi a tutti (mittente e destinatari dell'originale)." },
+        "reply_all": { "type": "boolean", "description": "Rispondi a tutti (mittente e destinatari dell'originale). Senza, la risposta va al mittente e tiene le persone in Cc dell'originale." },
         "attachments": {
             "type": "array",
             "items": { "type": "string" },
@@ -201,6 +201,43 @@ pub fn definitions() -> Value {
              il numero della richiesta: l'esito si legge con request_status.",
             email,
             &["body"],
+            Kind::Write,
+        ),
+        tool(
+            "edit_draft",
+            "Modifica una bozza",
+            "Cambia destinatari, oggetto o testo di una bozza; i campi che non indichi restano com'erano, body \
+             sostituisce il testo nuovo (firma e citazione restano). Senza uid modifica il messaggio aperto nella \
+             finestra di scrittura di Postamon, sotto gli occhi dell'utente (composeOpen in current_message). Con uid \
+             modifica una bozza salvata nella cartella Bozze (le trovi con list_messages e folder drafts): Postamon \
+             la risalva con gli allegati e ne restituisce il nuovo uid. I file in attachments si aggiungono.",
+            json!({
+                "account": account,
+                "folder": { "type": "string", "description": "Cartella della bozza (drafts se manca)." },
+                "uid": { "type": "integer", "description": "Bozza salvata da modificare. Se manca: il messaggio in scrittura." },
+                "to": { "type": "string", "description": "Destinatari separati da virgola (sostituiscono quelli di prima)." },
+                "cc": { "type": "string", "description": "Copia, separati da virgola (sostituiscono quelli di prima)." },
+                "bcc": { "type": "string", "description": "Copia nascosta, separati da virgola." },
+                "subject": { "type": "string", "description": "Oggetto." },
+                "body": { "type": "string", "description": "Testo nuovo completo, senza firma né citazione." },
+                "attachments": { "type": "array", "items": { "type": "string" }, "description": "File da aggiungere: percorsi completi sul PC." },
+            }),
+            &[],
+            Kind::Write,
+        ),
+        tool(
+            "send_draft",
+            "Invia una bozza",
+            "Invia una bozza salvata nella cartella Bozze così com'è (allegati compresi), dopo la conferma \
+             dell'utente in Postamon, dove la vede per intero e può anche modificarla. Inviata, sparisce da Bozze. \
+             Per cambiarla prima usa edit_draft. Se l'utente non risponde entro un minuto ricevi il numero della \
+             richiesta: l'esito si legge con request_status.",
+            json!({
+                "account": account,
+                "folder": { "type": "string", "description": "Cartella della bozza (drafts se manca)." },
+                "uid": { "type": "integer", "description": "Bozza da inviare." },
+            }),
+            &["uid"],
             Kind::Write,
         ),
         tool(
@@ -306,6 +343,8 @@ pub async fn call(app: &AppHandle, state: &Arc<AppState>, client: &str, name: &s
         "current_message" => current_message(state),
         "compose_email" => compose_email(app, state, &args).await,
         "send_email" => send_email(app, state, client, &args).await,
+        "edit_draft" => edit_draft(app, state, &args).await,
+        "send_draft" => send_draft(app, state, client, &args).await,
         "mark_messages" => mark_messages(app, state, &args).await,
         "move_messages" => move_messages(app, state, client, &args).await,
         "trash_messages" => trash_messages(app, state, client, &args).await,
@@ -611,6 +650,7 @@ fn current_message(state: &AppState) -> Result<Outcome> {
         "folder": ctx.folder,
         "message": message,
         "composeOpen": ctx.compose_open,
+        "compose": ctx.compose,
     })))
 }
 
@@ -742,6 +782,118 @@ async fn send_email(app: &AppHandle, state: &Arc<AppState>, client: &str, args: 
             Ok(match report.warning {
                 Some(w) => format!("Inviato. {w}"),
                 None => "Inviato.".to_string(),
+            })
+        }
+        .boxed()
+    });
+    Ok(Outcome::ok(state.claude.confirms.ask(app, client, "send", detail, action).await))
+}
+
+// ---- bozze ----
+
+/// Bozza salvata indicata da folder (drafts se manca) e uid, letta com'è sul server.
+async fn saved_draft(state: &Arc<AppState>, args: &Value) -> Result<(Account, commands::DraftCompose)> {
+    let acc = account(state, args)?;
+    let folder = folder(state, &acc, Some(text(args, "folder").unwrap_or("drafts")))?;
+    let uid = uid_arg(args, "uid")?;
+    if state.store.folder_role(&acc.id, &folder)?.as_deref() != Some("drafts") {
+        bail!("Il messaggio {uid} non è nella cartella Bozze: si modificano e si inviano così solo le bozze");
+    }
+    let ctx = state.claude.context();
+    if ctx.compose_open && ctx.compose_draft.as_ref().is_some_and(|d| d.folder == folder && d.uid == uid) {
+        bail!(
+            "Questa bozza è aperta nella finestra di scrittura di Postamon: modificala con edit_draft senza uid, \
+             e l'invio lo fa l'utente con Invia"
+        );
+    }
+    let raw = commands::load_raw(state, &acc, &folder, uid).await?;
+    let d = commands::draft_compose(&acc, &raw, MsgRef { folder, uid })?;
+    Ok((acc, d))
+}
+
+/// Campi da cambiare: quelli indicati, anche vuoti (per togliere tutti i Cc).
+fn draft_changes(args: &Value) -> Result<serde_json::Map<String, Value>> {
+    let mut changes = serde_json::Map::new();
+    for key in ["to", "cc", "bcc", "subject", "body"] {
+        if let Some(v) = args.get(key) {
+            let v = v.as_str().ok_or_else(|| anyhow!("{key} deve essere un testo"))?;
+            let v = if key == "body" { v.replace("\r\n", "\n").trim_end().to_string() } else { v.trim().to_string() };
+            changes.insert(key.to_string(), Value::String(v));
+        }
+    }
+    let files = attachments_arg(args)?;
+    if !files.is_empty() {
+        changes.insert("attachments".to_string(), json!(files));
+    }
+    if changes.is_empty() {
+        bail!("Indica cosa cambiare: to, cc, bcc, subject, body o attachments");
+    }
+    Ok(changes)
+}
+
+async fn edit_draft(app: &AppHandle, state: &Arc<AppState>, args: &Value) -> Result<Outcome> {
+    let changes = draft_changes(args)?;
+    if number(args, "uid").is_none() {
+        if !state.claude.context().compose_open {
+            bail!("In Postamon non c'è un messaggio in scrittura: per una bozza salvata indica uid");
+        }
+        app.emit("claude-compose-edit", Value::Object(changes))?;
+        super::bring_to_front(app);
+        return Ok(Outcome::ok(
+            "Fatto: il messaggio nella finestra di scrittura è cambiato. L'utente lo rivede e lo invia lui.",
+        ));
+    }
+    let (acc, mut d) = saved_draft(state, args).await?;
+    let get = |key: &str| changes.get(key).and_then(Value::as_str).map(str::to_string);
+    let c = &mut d.compose;
+    for (key, slot) in [("to", &mut c.to), ("cc", &mut c.cc), ("bcc", &mut c.bcc), ("subject", &mut c.subject), ("body", &mut c.body)] {
+        if let Some(v) = get(key) {
+            *slot = v;
+        }
+    }
+    let files = changes
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let forwarded = d.forwarded;
+    let (input, previous) = d.outgoing(files);
+    let saved = commands::save_draft(app, state, input, Some(previous), forwarded).await?;
+    Ok(Outcome::json(&json!({
+        "account": acc.email,
+        "saved": true,
+        "folder": saved.draft.as_ref().map(|r| r.folder.clone()),
+        "uid": saved.draft.as_ref().map(|r| r.uid),
+        "note": if saved.draft.is_some() {
+            "Bozza risalvata: il numero (uid) è nuovo, quello di prima non vale più."
+        } else {
+            "Bozza salvata, ma il server non dice il suo nuovo numero: cercala con list_messages."
+        },
+    })))
+}
+
+async fn send_draft(app: &AppHandle, state: &Arc<AppState>, client: &str, args: &Value) -> Result<Outcome> {
+    let (acc, d) = saved_draft(state, args).await?;
+    if [&d.compose.to, &d.compose.cc, &d.compose.bcc].iter().all(|s| s.trim().is_empty()) {
+        bail!("La bozza non ha destinatari: aggiungili con edit_draft");
+    }
+    let signature = d.compose.signature_id.as_deref().and_then(|id| state.signatures.get(id)).map(|s| s.name);
+    let files: Vec<Value> = d.draft_attachments.iter().map(|a| json!({ "name": a.name, "size": a.size })).collect();
+    // Con «Modifica» la finestra di scrittura riparte da questa bozza, allegati compresi.
+    let detail = json!({
+        "from": person(&acc.name, &acc.email),
+        "signature": signature,
+        "files": files,
+        "draft": d,
+    });
+    let (app2, state2) = (app.clone(), state.clone());
+    let action: Action = Box::new(move || {
+        async move {
+            let (input, draft) = d.outgoing(Vec::new());
+            let report = commands::send_with_draft(&app2, &state2, input, Some(draft)).await?;
+            Ok(match report.warning {
+                Some(w) => format!("Inviato. {w}"),
+                None => "Inviato: la bozza non è più in Bozze.".to_string(),
             })
         }
         .boxed()
@@ -1020,7 +1172,7 @@ mod tests {
     fn definitions_are_complete() {
         let list = definitions();
         let tools = list.as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 19);
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(!t["description"].as_str().unwrap().is_empty(), "{name}");

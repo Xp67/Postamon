@@ -16,6 +16,7 @@ import {
   type ClaudeOpen,
   type ClaudeRequest,
   type ClaudeStatus,
+  type ComposeContext,
   type Contact,
   type Company,
   type CompanyInput,
@@ -29,6 +30,7 @@ import {
   type MessagePage,
   type MsgRef,
   type Opened,
+  type ReplyMode,
   type SendReport,
   type Summary,
   type SyncError,
@@ -682,16 +684,56 @@ export default function App() {
   useEffect(() => {
     setClaudeOverride((o) => (o && o.key !== selectedKey ? null : o));
   }, [selectedKey]);
+  // Il messaggio in scrittura va a Claude solo col pannello aperto accanto; la bozza
+  // da cui viene sempre, così Claude non la cambia sul server mentre è aperta qui.
+  const [composeLive, setComposeLive] = useState<{ live: ComposeContext; draft: MsgRef | null } | null>(null);
   useEffect(() => {
-    void api
-      .claudeContext({
-        accountId: current?.accountId ?? null,
-        folder: view === "mail" ? (current?.folder ?? null) : null,
-        uid: claudeFocus ? selectedUid : null,
-        composeOpen,
-      })
-      .catch(() => {});
-  }, [current, view, selectedUid, composeOpen, claudeFocus]);
+    if (!composeOpen) setComposeLive(null);
+  }, [composeOpen]);
+  const onComposeLive = useCallback((live: ComposeContext, draft: MsgRef | null) => setComposeLive({ live, draft }), []);
+  useEffect(() => {
+    // Si scrive di continuo: il contesto parte quando ci si ferma un attimo.
+    const timer = window.setTimeout(() => {
+      void api
+        .claudeContext({
+          accountId: current?.accountId ?? null,
+          folder: view === "mail" ? (current?.folder ?? null) : null,
+          uid: claudeFocus ? selectedUid : null,
+          composeOpen,
+          compose: composeOpen && claudeOpen && composeLive ? composeLive.live : null,
+          composeDraft: composeOpen ? (composeLive?.draft ?? null) : null,
+        })
+        .catch(() => {});
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [current, view, selectedUid, composeOpen, claudeFocus, claudeOpen, composeLive]);
+
+  // Con il pannello Claude aperto la finestra di scrittura si ferma al suo bordo, così
+  // si scrive e si parla con Claude insieme.
+  const [claudeInset, setClaudeInset] = useState<number | null>(null);
+  useEffect(() => {
+    if (!composeOpen || !claudeOpen) {
+      setClaudeInset(null);
+      return;
+    }
+    const panel = document.querySelector<HTMLElement>(".claude-panel");
+    if (!panel) return;
+    const measure = () => setClaudeInset(Math.max(0, window.innerWidth - panel.getBoundingClientRect().left));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(panel);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [composeOpen, claudeOpen, claudeMounted]);
+
+  /** Apre il pannello Claude (dalla finestra di scrittura) e porta il cursore nella sua casella. */
+  const openClaude = () => {
+    if (!claudeOpen) toggleClaude();
+    window.setTimeout(() => document.querySelector<HTMLTextAreaElement>(".claude-panel textarea")?.focus(), 60);
+  };
 
   // Da fare: quanti sono aperti, per il numero nella barra laterale.
   const [todoCounts, setTodoCounts] = useState<Record<string, TodoCount>>({});
@@ -808,7 +850,7 @@ export default function App() {
     if (compose) throw new Error("C'è già un messaggio in scrittura: chiudilo prima");
     const data = await api.composeFrom(message.accountId, message.folder, message.uid, all ? "replyAll" : "reply");
     // Il testo dell'add-on va sopra la firma e la citazione.
-    setCompose({ ...data, bcc: "", body: body.trimEnd() });
+    setCompose({ ...data, body: body.trimEnd() });
   };
 
   const openAddonButton = (entry: AddonEntry, key: MessageKey) => {
@@ -820,10 +862,10 @@ export default function App() {
   // I comandi sul messaggio valgono per quello letto e per quello accanto:
   // ricevono il messaggio su cui agire.
 
-  const reply = async (key: MessageKey, mode: "reply" | "replyAll" | "forward") => {
+  const reply = async (key: MessageKey, mode: ReplyMode) => {
     try {
       const data = await api.composeFrom(key.accountId, key.folder, key.uid, mode);
-      setCompose({ ...data, bcc: "" });
+      setCompose(data);
     } catch (e) {
       showToast(errorText(e), "error");
     }
@@ -1396,6 +1438,7 @@ export default function App() {
             status={claudeStatus}
             onRefresh={refreshClaude}
             openSubject={view === "mail" && opened ? opened.subject : null}
+            composeSubject={composeOpen && composeLive ? composeLive.live.subject : null}
             focused={claudeFocus}
             follow={claudeFollow}
             onFollow={followOpenMessage}
@@ -1449,6 +1492,9 @@ export default function App() {
           onClose={() => setCompose(null)}
           onSent={onSent}
           onDraftSaved={(saved, previous, closing) => onDraftSaved(compose.accountId, saved, previous, closing)}
+          onOpenClaude={openClaude}
+          claudeInset={claudeInset}
+          onLive={onComposeLive}
         />
       )}
 

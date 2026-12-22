@@ -354,6 +354,8 @@ export interface JevActions {
   by: string[];
   /** Domande incerte che tengono la mail in Posta in arrivo. */
   held?: string[];
+  /** Risposta (come «Pubblicità») che non ha spostato la mail perché la manda un collega. */
+  colleague?: string | null;
 }
 
 /** `live`: posta arrivata, azioni subito; `trial`: prova da applicare; `applied`: prova applicata. */
@@ -428,10 +430,14 @@ export interface TodoCount {
   due: number;
 }
 
+/** Come rispondere: `reply` tiene le persone in Cc e Ccn, `replySender` scrive solo al mittente. */
+export type ReplyMode = "reply" | "replySender" | "replyAll" | "forward";
+
 export interface ComposeData {
   accountId: string;
   to: string;
   cc: string;
+  bcc: string;
   subject: string;
   body: string;
   /** Citazione o messaggio inoltrato, sotto la firma. */
@@ -495,7 +501,6 @@ export interface SavedDraft {
 
 /** Bozza riaperta nella finestra di scrittura. */
 export interface DraftData extends ComposeData {
-  bcc: string;
   draft: MsgRef;
   draftAttachments: Attachment[];
   /** Era un inoltro. */
@@ -733,6 +738,20 @@ export interface ClaudeContext {
   folder: string | null;
   uid: number | null;
   composeOpen: boolean;
+  /** Il messaggio che si sta scrivendo, quando il pannello Claude è aperto accanto. */
+  compose: ComposeContext | null;
+  /** Bozza salvata da cui viene il messaggio in scrittura: Claude non la tocca sul server. */
+  composeDraft: MsgRef | null;
+}
+
+/** Messaggio in scrittura com'è adesso, per Claude. */
+export interface ComposeContext {
+  accountId: string;
+  to: string;
+  cc: string;
+  bcc: string;
+  subject: string;
+  body: string;
 }
 
 export interface ClaudeMessageBrief {
@@ -881,7 +900,7 @@ export const api = {
   importContacts: (accountId: string, contacts: ContactInput[]) =>
     invoke<ImportReport>("address_book_import", { accountId, contacts }),
   filesInfo: (paths: string[]) => invoke<FileInfo[]>("files_info", { paths }),
-  composeFrom: (accountId: string, folder: string, uid: number, mode: "reply" | "replyAll" | "forward") =>
+  composeFrom: (accountId: string, folder: string, uid: number, mode: ReplyMode) =>
     invoke<ComposeData>("compose_from", { accountId, folder, uid, mode }),
   send: (input: Outgoing, draft: DraftRef | null = null) =>
     invoke<SendReport>("message_send", { input, draft }),
@@ -983,6 +1002,10 @@ export function claudeToolText(name: string, input: Record<string, unknown> | nu
       return "Prepara un messaggio";
     case "send_email":
       return "Chiede di inviare un messaggio";
+    case "edit_draft":
+      return input?.uid == null ? "Modifica il messaggio che stai scrivendo" : "Modifica una bozza";
+    case "send_draft":
+      return "Chiede di inviare una bozza";
     case "mark_messages":
       return "Segna dei messaggi";
     case "move_messages":

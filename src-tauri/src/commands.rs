@@ -843,6 +843,7 @@ pub struct Compose {
     pub(crate) account_id: String,
     pub(crate) to: String,
     pub(crate) cc: String,
+    pub(crate) bcc: String,
     pub(crate) subject: String,
     /// Testo nuovo: in una risposta parte vuoto.
     pub(crate) body: String,
@@ -867,6 +868,11 @@ pub async fn compose_from(state: St<'_>, account_id: String, folder: String, uid
     run.await.map_err(fail)
 }
 
+/// Risposta o inoltro di un messaggio. `mode`:
+/// - `reply`: al mittente, tenendo le persone in Cc (e in Ccn, se il messaggio le dice);
+/// - `replySender`: solo al mittente, senza Cc né Ccn;
+/// - `replyAll`: al mittente, con gli altri destinatari e le persone in Cc (e in Ccn);
+/// - `forward`: inoltro con gli allegati.
 pub(crate) fn compose_reply(acc: &Account, raw: &[u8], source: MsgRef, mode: &str) -> Result<Compose> {
     let o = render::original(raw)?;
     let is_me = |p: &(String, String)| p.1.eq_ignore_ascii_case(&acc.email);
@@ -885,6 +891,7 @@ pub(crate) fn compose_reply(acc: &Account, raw: &[u8], source: MsgRef, mode: &st
             account_id: acc.id.clone(),
             to: String::new(),
             cc: String::new(),
+            bcc: String::new(),
             subject: with_prefix("I: ", &o.subject, &["i:", "fw:", "fwd:", "inoltro:"]),
             body: String::new(),
             quote: format!("{header}\n{}", o.text.trim_end()),
@@ -902,13 +909,23 @@ pub(crate) fn compose_reply(acc: &Account, raw: &[u8], source: MsgRef, mode: &st
         to = o.to.clone();
     }
     let mut cc: Vec<(String, String)> = Vec::new();
-    if mode == "replyAll" {
-        for p in o.to.iter().chain(o.cc.iter()) {
-            let seen = to.iter().chain(cc.iter()).any(|q| q.1.eq_ignore_ascii_case(&p.1));
+    let mut bcc: Vec<(String, String)> = Vec::new();
+    // Ognuno una volta sola, e mai la casella stessa.
+    let add = |list: &mut Vec<(String, String)>, from: &[(String, String)], taken: &[&[(String, String)]]| {
+        for p in from {
+            let seen = taken.iter().any(|t| t.iter().any(|q| q.1.eq_ignore_ascii_case(&p.1)))
+                || list.iter().any(|q| q.1.eq_ignore_ascii_case(&p.1));
             if !is_me(p) && !seen {
-                cc.push(p.clone());
+                list.push(p.clone());
             }
         }
+    };
+    if mode == "replyAll" {
+        add(&mut cc, &o.to, &[to.as_slice()]);
+    }
+    if mode == "reply" || mode == "replyAll" {
+        add(&mut cc, &o.cc, &[to.as_slice()]);
+        add(&mut bcc, &o.bcc, &[to.as_slice(), cc.as_slice()]);
     }
     let quoted = o
         .text
@@ -930,6 +947,7 @@ pub(crate) fn compose_reply(acc: &Account, raw: &[u8], source: MsgRef, mode: &st
         account_id: acc.id.clone(),
         to: to.iter().map(format_person).collect::<Vec<_>>().join(", "),
         cc: cc.iter().map(format_person).collect::<Vec<_>>().join(", "),
+        bcc: bcc.iter().map(format_person).collect::<Vec<_>>().join(", "),
         subject: with_prefix("R: ", &o.subject, &["r:", "re:", "ris:"]),
         body: String::new(),
         quote: format!("{intro}\n{quoted}"),
@@ -1061,7 +1079,7 @@ pub(crate) async fn send_message(app: &AppHandle, state: &AppState, input: Outgo
     send_with_draft(app, state, input, None).await
 }
 
-async fn send_with_draft(app: &AppHandle, state: &AppState, input: Outgoing, draft: Option<DraftRef>) -> Result<SendReport> {
+pub(crate) async fn send_with_draft(app: &AppHandle, state: &AppState, input: Outgoing, draft: Option<DraftRef>) -> Result<SendReport> {
     let acc = state.accounts.get(&input.account_id)?;
     let files = outgoing_files(state, &acc, &input, draft.as_ref()).await?;
     let signature = match &input.signature_id {
@@ -1155,7 +1173,7 @@ struct DraftState {
 #[serde(rename_all = "camelCase")]
 pub struct SavedDraft {
     /// La bozza sul server, se si è riusciti a ritrovarla dopo averla salvata.
-    draft: Option<MsgRef>,
+    pub(crate) draft: Option<MsgRef>,
     /// I suoi allegati: da qui in poi viaggiano con la bozza.
     attachments: Vec<Attachment>,
 }
@@ -1254,11 +1272,35 @@ pub(crate) fn draft_raw(
 #[serde(rename_all = "camelCase")]
 pub struct DraftCompose {
     #[serde(flatten)]
-    compose: Compose,
-    bcc: String,
-    draft: MsgRef,
-    draft_attachments: Vec<Attachment>,
-    forwarded: bool,
+    pub(crate) compose: Compose,
+    pub(crate) draft: MsgRef,
+    pub(crate) draft_attachments: Vec<Attachment>,
+    pub(crate) forwarded: bool,
+}
+
+impl DraftCompose {
+    /// Il messaggio da salvare o inviare, con la bozza da cui viene e tutti i suoi allegati.
+    pub(crate) fn outgoing(&self, attachments: Vec<String>) -> (Outgoing, DraftRef) {
+        let c = &self.compose;
+        let input = Outgoing {
+            account_id: c.account_id.clone(),
+            to: c.to.clone(),
+            cc: c.cc.clone(),
+            bcc: c.bcc.clone(),
+            subject: c.subject.clone(),
+            body: c.body.clone(),
+            quote: c.quote.clone(),
+            signature_id: c.signature_id.clone(),
+            attachments,
+            in_reply_to: c.in_reply_to.clone(),
+            references: c.references.clone(),
+            reply: c.reply.clone(),
+            forward: None,
+            auto: None,
+        };
+        let keep = self.draft_attachments.iter().map(|a| a.index).collect();
+        (input, DraftRef { folder: self.draft.folder.clone(), uid: self.draft.uid, keep })
+    }
 }
 
 #[tauri::command]
@@ -1275,12 +1317,13 @@ pub(crate) fn draft_compose(acc: &Account, raw: &[u8], source: MsgRef) -> Result
     let parts = render::draft_parts(raw)?;
     let attachments = render::attachment_list(raw)?;
     let saved = parts.state.as_deref().and_then(|s| serde_json::from_slice::<DraftState>(s).ok());
-    let (compose, bcc, forwarded) = match saved {
+    let (compose, forwarded) = match saved {
         Some(s) => (
             Compose {
                 account_id: acc.id.clone(),
                 to: s.to,
                 cc: s.cc,
+                bcc: s.bcc,
                 subject: s.subject,
                 body: s.body,
                 quote: s.quote,
@@ -1291,7 +1334,6 @@ pub(crate) fn draft_compose(acc: &Account, raw: &[u8], source: MsgRef) -> Result
                 forward: None,
                 forward_attachments: Vec::new(),
             },
-            s.bcc,
             s.forwarded,
         ),
         // Bozza di un altro programma (Outlook): il suo testo, firma compresa,
@@ -1304,6 +1346,7 @@ pub(crate) fn draft_compose(acc: &Account, raw: &[u8], source: MsgRef) -> Result
                     account_id: acc.id.clone(),
                     to: list(&parts.to),
                     cc: list(&parts.cc),
+                    bcc: list(&parts.bcc),
                     subject: parts.subject,
                     body: parts.text,
                     quote: String::new(),
@@ -1314,12 +1357,11 @@ pub(crate) fn draft_compose(acc: &Account, raw: &[u8], source: MsgRef) -> Result
                     forward: None,
                     forward_attachments: Vec::new(),
                 },
-                list(&parts.bcc),
                 false,
             )
         }
     };
-    Ok(DraftCompose { compose, bcc, draft: source, draft_attachments: attachments, forwarded })
+    Ok(DraftCompose { compose, draft: source, draft_attachments: attachments, forwarded })
 }
 
 // ---- chat interna ----
@@ -1823,12 +1865,29 @@ pub fn claude_chat_send(app: AppHandle, state: St<'_>, text: String) -> Res<u64>
 }
 
 /// Il messaggio per Claude con davanti cosa ha aperto l'utente.
+/// Testo scritto finora che va a Claude con ogni richiesta: oltre non serve a capire la bozza.
+const COMPOSE_BODY_MAX: usize = 20_000;
+
 fn with_context(state: &AppState, text: &str) -> String {
     let ctx = state.claude.context();
     let Some(acc) = ctx.account_id.as_deref().and_then(|id| state.accounts.get(id).ok()) else {
         return text.to_string();
     };
     let mut note = format!("[Postamon] Casella aperta: {}.", acc.email);
+    if let Some(c) = &ctx.compose {
+        let from = state.accounts.get(&c.account_id).map(|a| a.email).unwrap_or_else(|_| acc.email.clone());
+        let or_none = |s: &str| if s.trim().is_empty() { "(nessuno)".to_string() } else { s.trim().to_string() };
+        let body: String = c.body.chars().take(COMPOSE_BODY_MAX).collect();
+        note.push_str(&format!(
+            " Messaggio che l'utente sta scrivendo, non ancora inviato: da {from}, A: {}, Cc: {}, Ccn: {}, \
+             oggetto «{}». Testo scritto finora:\n<<<\n{}\n>>>\n",
+            or_none(&c.to),
+            or_none(&c.cc),
+            or_none(&c.bcc),
+            c.subject.trim(),
+            body.trim_end()
+        ));
+    }
     if let (Some(folder), Some(uid)) = (&ctx.folder, ctx.uid)
         && let Ok(Some(s)) = state.store.summary(&acc.id, folder, uid)
     {
@@ -1888,6 +1947,30 @@ References: <m1@x.it>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nVa bene.
         assert_eq!(c.body, "");
         assert_eq!(c.signature_id.as_deref(), Some("risposte"));
         assert_eq!(c.quote, "Il 21 ottobre 2026, 10:42, Anna <anna@x.it> ha scritto:\n> Va bene.\n> Grazie");
+    }
+
+    #[test]
+    fn reply_keeps_copies_unless_asked() {
+        let source = || MsgRef { folder: "INBOX".into(), uid: 4 };
+        // Rispondi: il mittente, più chi era in Cc; gli altri destinatari no.
+        let c = compose_reply(&account(), ORIGINAL.as_bytes(), source(), "reply").unwrap();
+        assert_eq!(c.to, "Anna <anna@x.it>");
+        assert_eq!(c.cc, "info@ds.it");
+        assert_eq!(c.bcc, "");
+        // Rispondi senza Cc e Ccn: solo il mittente.
+        let c = compose_reply(&account(), ORIGINAL.as_bytes(), source(), "replySender").unwrap();
+        assert_eq!((c.to.as_str(), c.cc.as_str(), c.bcc.as_str()), ("Anna <anna@x.it>", "", ""));
+
+        // Copia di un messaggio mandato da me, col Ccn: la risposta lo ritrova.
+        let sent = "From: Marco <marco@ds.it>\r\nTo: Anna <anna@x.it>\r\nCc: Luca <luca@x.it>, marco@ds.it\r\n\
+Bcc: Capo <capo@ds.it>, Anna <anna@x.it>\r\nSubject: Preventivo\r\nMessage-ID: <s1@ds.it>\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\nEcco.\r\n";
+        let c = compose_reply(&account(), sent.as_bytes(), MsgRef { folder: "Sent".into(), uid: 9 }, "reply").unwrap();
+        assert_eq!(c.to, "Anna <anna@x.it>");
+        assert_eq!(c.cc, "Luca <luca@x.it>", "la casella stessa non torna in Cc");
+        assert_eq!(c.bcc, "Capo <capo@ds.it>", "chi è già fra i destinatari non si ripete in Ccn");
+        let c = compose_reply(&account(), sent.as_bytes(), MsgRef { folder: "Sent".into(), uid: 9 }, "replySender").unwrap();
+        assert_eq!((c.cc.as_str(), c.bcc.as_str()), ("", ""));
     }
 
     #[test]
@@ -1965,7 +2048,7 @@ References: <m1@x.it>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nVa bene.
 
         let d = draft_compose(&account(), &raw, MsgRef { folder: "INBOX.Drafts".into(), uid: 9 }).unwrap();
         assert_eq!(d.compose.to, "anna@x.it, luca@");
-        assert_eq!(d.bcc, "Capo <capo@ds.it>");
+        assert_eq!(d.compose.bcc, "Capo <capo@ds.it>");
         assert_eq!(d.compose.body, body);
         assert_eq!(d.compose.quote, "Anna ha scritto:\n> Va bene?");
         assert_eq!(d.compose.signature_id.as_deref(), Some("risposte"));

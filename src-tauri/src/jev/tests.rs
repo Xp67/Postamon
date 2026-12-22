@@ -2,6 +2,10 @@ use std::sync::mpsc;
 
 use super::*;
 
+const NOBODY: Sender = Sender { contact: false, colleague: false };
+const CONTACT: Sender = Sender { contact: true, colleague: false };
+const COLLEAGUE: Sender = Sender { contact: false, colleague: true };
+
 fn folder(name: &str) -> Folder {
     Folder { name: name.into(), display: name.into(), role: None, depth: 0, selectable: true, unseen: 0, total: 0 }
 }
@@ -167,14 +171,14 @@ fn actions_take_only_sure_answers_first_folder_wins() {
         sure: true,
         ..Default::default()
     };
-    let a = actions(&qs, &[sure(&qs[0], "Fatture"), sure(&qs[1], "Sì"), sure(&qs[2], "Clienti")], false);
+    let a = actions(&qs, &[sure(&qs[0], "Fatture"), sure(&qs[1], "Sì"), sure(&qs[2], "Clienti")], NOBODY);
     assert_eq!(a.move_to.as_deref(), Some("Fatture"));
     assert!(a.flag && !a.mark_read);
     assert_eq!(a.by, ["Cartella", "Urgente"], "la seconda cartella non vale");
 
     let mut unsure = sure(&qs[0], "Fatture");
     unsure.sure = false;
-    let a = actions(&qs, &[unsure, sure(&qs[1], "No"), sure(&qs[2], "Altro")], false);
+    let a = actions(&qs, &[unsure, sure(&qs[1], "No"), sure(&qs[2], "Altro")], NOBODY);
     assert!(a.is_empty() && a.by.is_empty(), "«No» e «Altro» non fanno niente");
 }
 
@@ -208,18 +212,18 @@ fn spam_is_softer_for_contacts() {
     let q = spam();
     let qs = std::slice::from_ref(&q);
     // Sconosciuto: in Posta indesiderata, letto
-    let a = actions(qs, &[sure_at(&q, "Spam", 0.85)], false);
+    let a = actions(qs, &[sure_at(&q, "Spam", 0.85)], NOBODY);
     assert_eq!((a.move_to.as_deref(), a.mark_read), (Some("INBOX.Spam"), true));
     // In rubrica serve il 90%: all'85% non si fa niente
     let o = read_outcome(&q, Some(&json!({ "choice": "Spam", "confidence": 0.85 })), true);
     assert!(!o.sure && o.threshold == 0.9);
     // In rubrica e sicuro: Promozioni, da leggere
     let o = read_outcome(&q, Some(&json!({ "choice": "Spam", "confidence": 0.95 })), true);
-    let a = actions(qs, &[o], true);
+    let a = actions(qs, &[o], CONTACT);
     assert_eq!((a.move_to.as_deref(), a.mark_read), (Some("INBOX.Promozioni"), false));
     // Pubblicità da chi è in rubrica: resta dov'è
     let o = read_outcome(&q, Some(&json!({ "choice": "Pubblicità", "confidence": 0.95 })), true);
-    assert!(actions(qs, &[o], true).is_empty());
+    assert!(actions(qs, &[o], CONTACT).is_empty());
 }
 
 #[test]
@@ -258,13 +262,13 @@ fn todo_takes_due_and_title_from_other_questions() {
     };
     let qs = [todo.clone(), what.clone(), when.clone()];
     let yes = read_outcome(&todo, Some(&json!({ "noul": 0.9 })), false);
-    let a = actions(&qs, &[yes, sure_at(&what, "Rispondere", 0.7), sure_at(&when, "Entro la settimana", 0.8)], false);
+    let a = actions(&qs, &[yes, sure_at(&what, "Rispondere", 0.7), sure_at(&when, "Entro la settimana", 0.8)], NOBODY);
     assert!(a.todo);
     assert_eq!((a.todo_title.as_deref(), a.due_days), (Some("Rispondere"), Some(7)));
     assert_eq!(a.by, ["Da fare", "Che cosa fare", "Entro quando"]);
     // Senza il sì, titolo e scadenza non servono a niente
     let no = read_outcome(&todo, Some(&json!({ "noul": 0.1 })), false);
-    let a = actions(&qs, &[no, sure_at(&what, "Pagare", 0.9), sure_at(&when, "Oggi", 0.9)], false);
+    let a = actions(&qs, &[no, sure_at(&what, "Pagare", 0.9), sure_at(&when, "Oggi", 0.9)], NOBODY);
     assert!(a.is_empty() && a.due_days.is_none() && a.todo_title.is_none() && a.by.is_empty());
 }
 
@@ -277,23 +281,70 @@ fn unsure_hold_question_keeps_the_mail_in_inbox() {
     let qs = [q.clone(), todo.clone()];
     // Tutte e due sicure: esce da Posta in arrivo
     let yes = read_outcome(&todo, Some(&json!({ "noul": 0.95 })), false);
-    let a = actions(&qs, &[sure_at(&q, "Posta normale", 0.9), yes.clone()], false);
+    let a = actions(&qs, &[sure_at(&q, "Posta normale", 0.9), yes.clone()], NOBODY);
     assert_eq!((a.move_to.as_deref(), a.held.len()), (Some("INBOX.Archivio"), 0));
     // Il da fare è incerto: resta in Posta in arrivo, da leggere, ma il contrassegno del sì sicuro vale
     let maybe = read_outcome(&todo, Some(&json!({ "noul": 0.6 })), false);
-    let a = actions(&qs, &[sure_at(&q, "Spam", 0.95), maybe], false);
+    let a = actions(&qs, &[sure_at(&q, "Spam", 0.95), maybe], NOBODY);
     assert_eq!((a.move_to.as_deref(), a.mark_read), (None, false));
     assert_eq!(a.held, ["Urgente"]);
     assert!(a.by.is_empty(), "lo spam sicuro non ha fatto niente");
     // Jev non ha risposto alla domanda che trattiene: idem
     let missing = read_outcome(&q, None, false);
-    let a = actions(&qs, &[missing, yes], false);
+    let a = actions(&qs, &[missing, yes], NOBODY);
     assert_eq!((a.move_to.as_deref(), a.flag, a.held.as_slice()), (None, true, ["Spam e pubblicità".to_string()].as_slice()));
     // Senza «trattieni» la domanda incerta non blocca le altre
     let free = [Question { hold: false, ..q.clone() }, Question { hold: false, ..todo.clone() }];
     let maybe = read_outcome(&todo, Some(&json!({ "noul": 0.6 })), false);
-    let a = actions(&free, &[sure_at(&q, "Spam", 0.95), maybe], false);
+    let a = actions(&free, &[sure_at(&q, "Spam", 0.95), maybe], NOBODY);
     assert_eq!((a.move_to.as_deref(), a.mark_read), (Some("INBOX.Spam"), true));
+}
+
+#[test]
+fn colleague_is_the_same_company_domain() {
+    let own = "marco@negozio.example";
+    assert!(colleague("sara@negozio.example", own));
+    assert!(colleague(" Sara@NEGOZIO.example ", own));
+    assert!(colleague(own, own), "la mail mandata a se stessi");
+    assert!(!colleague("sara@altro.example", own));
+    assert!(!colleague("sara@negozio.example.truffa.example", own));
+    assert!(!colleague("senza-chiocciola", own));
+    // Con una casella di un servizio per tutti nessuno è un collega
+    assert!(!colleague("chiunque@gmail.com", "marco@gmail.com"));
+    assert!(!colleague("ufficio@pec.negozio.example", "marco@pec.negozio.example"));
+    let rubrica: HashSet<String> = ["fornitore@altro.example".to_string()].into();
+    assert_eq!(Sender::new("Fornitore@altro.example", own, &rubrica), CONTACT);
+    assert_eq!(Sender::new("sara@negozio.example", own, &rubrica), COLLEAGUE);
+    assert!(COLLEAGUE.known() && CONTACT.known() && !NOBODY.known());
+}
+
+#[test]
+fn colleague_mail_never_leaves_inbox_as_advertising() {
+    let mut q = spam();
+    q.answers[2].move_to = Some("INBOX.Archivio".into());
+    let todo = noul();
+    let qs = [q.clone(), todo.clone()];
+    let yes = read_outcome(&todo, Some(&json!({ "noul": 0.95 })), true);
+    // Una collega manda un volantino da guardare e Jev dice «Pubblicità»: resta in Posta in arrivo, da leggere
+    let promo = read_outcome(&q, Some(&json!({ "choice": "Pubblicità", "confidence": 0.97 })), COLLEAGUE.known());
+    assert_eq!(promo.threshold, 0.9, "per i colleghi vale la soglia della rubrica");
+    let a = actions(&qs, &[promo.clone(), yes.clone()], COLLEAGUE);
+    assert_eq!((a.move_to.as_deref(), a.mark_read, a.colleague.as_deref()), (None, false, Some("Pubblicità")));
+    assert!(a.flag, "le altre risposte valgono");
+    // Lo stesso per lo spam, anche se un'altra domanda sposterebbe
+    let spam = read_outcome(&q, Some(&json!({ "choice": "Spam", "confidence": 0.95 })), true);
+    let a = actions(&qs, &[spam, yes.clone()], COLLEAGUE);
+    assert_eq!((a.move_to, a.colleague.as_deref()), (None, Some("Spam")));
+    // Posta normale di un collega: in Archivio come sempre
+    let normal = read_outcome(&q, Some(&json!({ "choice": "Posta normale", "confidence": 0.95 })), true);
+    let a = actions(&qs, &[normal, yes], COLLEAGUE);
+    assert_eq!((a.move_to.as_deref(), a.colleague), (Some("INBOX.Archivio"), None));
+    // Chi è solo in rubrica segue la reazione per la rubrica
+    let a = actions(&qs, &[promo, read_outcome(&todo, None, true)], CONTACT);
+    assert_eq!((a.move_to.as_deref(), a.colleague), (None, None), "per «Pubblicità» in rubrica: resta dov'è");
+    let spam = read_outcome(&q, Some(&json!({ "choice": "Spam", "confidence": 0.95 })), true);
+    let a = actions(std::slice::from_ref(&q), &[spam], CONTACT);
+    assert_eq!((a.move_to.as_deref(), a.colleague), (Some("INBOX.Promozioni"), None));
 }
 
 #[test]
@@ -320,13 +371,18 @@ fn state_text_has_what_jev_needs() {
         has_attachments: true,
         ..Default::default()
     };
-    let s = state_text(&m, true);
+    let s = state_text(&m, CONTACT);
     assert!(s.starts_with("Da: Studio Bianchi <info@bianchi.example> (è nella rubrica)\n"), "{s}");
     assert!(s.contains("A: ordini@negozio.example\n"));
     assert!(s.contains("Oggetto: Fattura 118/2026\n"));
     assert!(s.contains("Allegati: sì\n"));
     assert!(s.ends_with("Testo:\nIn allegato la fattura."));
     assert!(!s.contains("programma"));
+    let s = state_text(&m, COLLEAGUE);
+    assert!(s.starts_with("Da: Studio Bianchi <info@bianchi.example> (un collega: scrive dallo stesso dominio della mia casella)\n"), "{s}");
+    let s = state_text(&m, Sender { contact: true, colleague: true });
+    assert!(s.contains("(un collega: scrive dallo stesso dominio della mia casella; è nella rubrica)\n"), "{s}");
+    assert!(state_text(&m, NOBODY).starts_with("Da: Studio Bianchi <info@bianchi.example>\n"));
 }
 
 #[test]
@@ -386,7 +442,7 @@ async fn asks_jev_and_reads_the_reply() {
         r#"{"model":"jev-1.14","answers":{"q_a1b2":{"type":"choice","choice":"Fatture","probabilities":{"Fatture":0.93,"Clienti":0.05,"Altro":0.02},"confidence":0.93},"q_c3d4":{"type":"noul","noul":0.1}},"usage":{"input_tokens":214,"output_tokens":0}}"#,
     )]);
     let jev = jev_at(url);
-    let ev = jev.evaluate("ts_prova_12345678", &[choice(), noul()], &message(), false).await.unwrap();
+    let ev = jev.evaluate("ts_prova_12345678", &[choice(), noul()], &message(), NOBODY).await.unwrap();
     let (auth, body) = rx.recv().unwrap();
     assert_eq!(auth, "Bearer ts_prova_12345678");
     assert_eq!(body["model"], client::MODEL);
@@ -405,21 +461,21 @@ async fn asks_jev_and_reads_the_reply() {
 #[tokio::test]
 async fn key_and_credit_errors_are_final_busy_server_is_retried() {
     let (url, _rx) = fake_jev(vec![(401, r#"{"error":{"message":"invalid api key"}}"#)]);
-    let err = jev_at(url).evaluate("k_12345678", &[choice()], &message(), false).await.err().unwrap();
+    let err = jev_at(url).evaluate("k_12345678", &[choice()], &message(), NOBODY).await.err().unwrap();
     assert_eq!(err, client::Failure::Key);
     assert!(err.fatal());
 
     let (url, _rx) = fake_jev(vec![(402, "{}")]);
-    let err = jev_at(url).evaluate("k_12345678", &[choice()], &message(), false).await.err().unwrap();
+    let err = jev_at(url).evaluate("k_12345678", &[choice()], &message(), NOBODY).await.err().unwrap();
     assert!(err.fatal() && err.text().contains("credito"));
 
     let (url, _rx) = fake_jev(vec![(400, r#"{"detail":"criteria: too many options"}"#)]);
-    let err = jev_at(url).evaluate("k_12345678", &[choice()], &message(), false).await.err().unwrap();
+    let err = jev_at(url).evaluate("k_12345678", &[choice()], &message(), NOBODY).await.err().unwrap();
     assert!(!err.fatal() && err.text().contains("too many options"), "{}", err.text());
 
     // Un 503 e poi la risposta: riprova da solo
     let (url, rx) = fake_jev(vec![(503, "busy"), (200, r#"{"answers":{"q_a1b2":{"choice":"Altro","confidence":0.8}}}"#)]);
-    let ev = jev_at(url).evaluate("k_12345678", &[choice()], &message(), false).await.unwrap();
+    let ev = jev_at(url).evaluate("k_12345678", &[choice()], &message(), NOBODY).await.unwrap();
     assert_eq!(ev.outcomes[0].answer.as_deref(), Some("Altro"));
     assert_eq!(rx.try_iter().count(), 2);
 }

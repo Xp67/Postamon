@@ -687,7 +687,8 @@ async fn handle(app: &AppHandle, state: &AppState, acc: &Account, cfg: &MailRule
         && plan.move_to.is_none()
         && let Some(j) = pass.jev.as_mut()
     {
-        let (actions, log) = jev::on_arrival(state, j, &m, in_contacts, uid).await;
+        let who = jev::Sender { contact: in_contacts, colleague: jev::colleague(&m.from.1, &acc.email) };
+        let (actions, log) = jev::on_arrival(state, j, &m, who, uid).await;
         if actions.todo {
             jev_todo = Some((actions.todo_title.clone(), actions.due_days));
         }

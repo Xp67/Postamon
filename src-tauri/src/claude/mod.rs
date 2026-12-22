@@ -76,6 +76,23 @@ pub struct Context {
     pub uid: Option<u32>,
     /// C'è una finestra di scrittura aperta: non se ne apre un'altra.
     pub compose_open: bool,
+    /// Il messaggio che si sta scrivendo, quando il pannello Claude è aperto accanto.
+    pub compose: Option<ComposeContext>,
+    /// Bozza salvata da cui viene il messaggio in scrittura: Claude non la tocca sul server.
+    pub compose_draft: Option<crate::commands::MsgRef>,
+}
+
+/// Messaggio in scrittura com'è adesso (non ancora inviato né salvato).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ComposeContext {
+    /// Casella da cui parte.
+    pub account_id: String,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body: String,
 }
 
 /// Indirizzo del server locale, letto da `postamon.exe --mcp`.

@@ -793,6 +793,11 @@ function QuestionEditor({
                       />
                       Se il mittente è in rubrica, fai altro
                     </label>
+                    <Help>
+                      Serve per le risposte da scartare, come spam e pubblicità: con chi conosci Postamon è più
+                      morbido. I colleghi, cioè chi scrive dallo stesso dominio della casella, contano come in
+                      rubrica, ma con queste risposte la loro mail non esce da Posta in arrivo: resta lì da leggere.
+                    </Help>
                   </div>
                   {a.contacts && (
                     <div className="jev-reaction-row">
@@ -1076,6 +1081,9 @@ function ResultRow({ entry: e, active, onSelect }: { entry: JevLogEntry; active:
 const heldText = (held: string[]) =>
   `Resta in Posta in arrivo: Jev non è sicuro di ${held.map((n) => `«${n}»`).join(" e ")}`;
 
+/** «Resta in Posta in arrivo: per Jev è «Pubblicità», ma la manda un collega». */
+const colleagueText = (answer: string) => `Resta in Posta in arrivo: per Jev è «${answer}», ma la manda un collega`;
+
 /** Le azioni di una prova, in parole: «Sposta in «Fatture»», «Segna come letto». */
 function plannedLines(a: Partial<JevActions> | null, folders: Folder[]): string[] {
   if (!a) return [];
@@ -1103,6 +1111,8 @@ function ResultDetail({ entry, folders, onApply }: { entry: JevLogEntry; folders
   const outcomes = entry.outcomes ?? [];
   const planned = plannedLines(entry.actions, folders);
   const held = entry.actions?.held ?? [];
+  const colleague = entry.actions?.colleague ?? null;
+  const stays = held.length > 0 || colleague !== null;
   const from = entry.fromName ? `${entry.fromName} <${entry.fromAddr}>` : entry.fromAddr;
 
   return (
@@ -1121,8 +1131,9 @@ function ResultDetail({ entry, folders, onApply }: { entry: JevLogEntry; folders
 
       <div className="rule-section">
         <div className="rule-section-head">{entry.status === "trial" ? "Applicando la prova" : "Che cosa è successo"}</div>
+        {colleague !== null && <div className="jev-nothing">{colleagueText(colleague)}.</div>}
         {held.length > 0 && <div className="jev-nothing">{heldText(held)}.</div>}
-        {held.length > 0 && planned.length === 0 && entry.done.length === 0 ? null : entry.status === "trial" ? (
+        {stays && planned.length === 0 && entry.done.length === 0 ? null : entry.status === "trial" ? (
           planned.length > 0 ? (
             <ul className="log-done jev-planned">
               {planned.map((l) => (

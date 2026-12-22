@@ -52,6 +52,8 @@ interface Props {
   onRefresh: () => Promise<ClaudeStatus | null>;
   /** Oggetto del messaggio aperto, se ce n'è uno. */
   openSubject: string | null;
+  /** Oggetto del messaggio in scrittura: Claude lo vede mentre il pannello è aperto. */
+  composeSubject: string | null;
   /** Claude vede il messaggio aperto (proposte rapide e «questo messaggio»). */
   focused: boolean;
   /** Claude segue da sé il messaggio che si apre. */
@@ -79,6 +81,7 @@ export function ClaudePanel({
   status,
   onRefresh,
   openSubject,
+  composeSubject,
   focused,
   follow,
   onFollow,
@@ -428,6 +431,17 @@ export function ClaudePanel({
           )}
         </div>
         <div className="claude-context">
+          {composeSubject !== null && (
+            <>
+              <SquarePen />
+              <span
+                className="claude-context-subject"
+                title="Claude vede destinatari, oggetto e testo del messaggio che stai scrivendo"
+              >
+                In scrittura: {composeSubject.trim() || "(senza oggetto)"}
+              </span>
+            </>
+          )}
           {openSubject !== null && focused && (
             <>
               <Mail />

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ChevronDown,
   Columns2,
   Download,
   File,
@@ -22,7 +23,7 @@ import {
   TriangleAlert,
   UserPlus,
 } from "lucide-react";
-import type { Attachment, Contact, ContactInput, Opened, Summary } from "../api";
+import type { Attachment, Contact, ContactInput, Opened, ReplyMode, Summary } from "../api";
 import { avatarHue, fileSize, fullDate, initials, senderLabel } from "../format";
 import { AddonIcon, type AddonEntry } from "./AddonFrame";
 import { contactLabel } from "../book";
@@ -34,7 +35,7 @@ interface Props {
   summary: Summary | null;
   loading: boolean;
   error: string;
-  onReply: (mode: "reply" | "replyAll" | "forward") => void;
+  onReply: (mode: ReplyMode) => void;
   onToggleSeen: () => void;
   onToggleFlag: () => void;
   onDelete: () => void;
@@ -96,6 +97,26 @@ export function Reader(props: Props) {
 
   // Cambiando messaggio la finestrella si chiude.
   useEffect(() => setAdding(null), [opened?.fromAddr, opened?.date, opened?.subject]);
+
+  // Menu della freccia di Rispondi: si chiude cliccando fuori, con Esc o cambiando messaggio.
+  const [replyMenu, setReplyMenu] = useState(false);
+  const replyBox = useRef<HTMLDivElement>(null);
+  useEffect(() => setReplyMenu(false), [opened?.fromAddr, opened?.date, opened?.subject]);
+  useEffect(() => {
+    if (!replyMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (!replyBox.current?.contains(e.target as Node)) setReplyMenu(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setReplyMenu(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [replyMenu]);
 
   if (!opened) {
     return (
@@ -214,10 +235,40 @@ export function Reader(props: Props) {
           </button>
         ) : (
           <>
-            <button className="btn" onClick={() => props.onReply("reply")} title="Rispondi">
-              <Reply />
-              <span className="btn-label">Rispondi</span>
-            </button>
+            <div className="split-btn" ref={replyBox}>
+              <button
+                className="btn"
+                onClick={() => props.onReply("reply")}
+                title="Rispondi al mittente, con le persone in Cc"
+              >
+                <Reply />
+                <span className="btn-label">Rispondi</span>
+              </button>
+              <button
+                className="btn split-arrow"
+                onClick={() => setReplyMenu(!replyMenu)}
+                aria-label="Altri modi di rispondere"
+                aria-haspopup="menu"
+                aria-expanded={replyMenu}
+                title="Altri modi di rispondere"
+              >
+                <ChevronDown />
+              </button>
+              {replyMenu && (
+                <div className="menu split-menu" role="menu">
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setReplyMenu(false);
+                      props.onReply("replySender");
+                    }}
+                  >
+                    <Reply />
+                    Rispondi senza Cc e Ccn
+                  </button>
+                </div>
+              )}
+            </div>
             <button className="btn" onClick={() => props.onReply("replyAll")} title="Rispondi a tutti">
               <ReplyAll />
               <span className="btn-label">Rispondi a tutti</span>

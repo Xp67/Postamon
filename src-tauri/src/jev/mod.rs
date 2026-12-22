@@ -18,6 +18,9 @@
 //!   sulla posta in arrivo né le prove richiedono quelli già visti.
 //! - A Jev vanno mittente, destinatari, oggetto, se ci sono allegati e il testo
 //!   nuovo del messaggio (senza le citazioni, al massimo `MAX_BODY` caratteri).
+//!   Del mittente si dice se è in rubrica e se è un collega (stesso dominio
+//!   della casella, `Sender`). Ai colleghi le risposte con una reazione per la
+//!   rubrica (spam, pubblicità) non tolgono la mail da Posta in arrivo.
 //! - Ogni risposta finisce nei risultati (`jev_log`), anche quelle delle prove,
 //!   che non spostano niente finché non si applicano.
 
@@ -160,6 +163,49 @@ impl Answer {
     }
 }
 
+// ---- chi manda il messaggio ----
+
+/// Chi manda il messaggio, per come lo tratta Jev.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sender {
+    /// È nella rubrica della casella.
+    pub contact: bool,
+    /// Scrive dallo stesso dominio della casella: un collega.
+    pub colleague: bool,
+}
+
+impl Sender {
+    /// `contacts`: gli indirizzi della rubrica, in minuscolo.
+    pub fn new(from: &str, own: &str, contacts: &HashSet<String>) -> Self {
+        Self { contact: contacts.contains(&from.to_lowercase()), colleague: colleague(from, own) }
+    }
+
+    /// Qualcuno che si conosce: per lui vale la soglia della rubrica e la
+    /// reazione più morbida.
+    pub fn known(self) -> bool {
+        self.contact || self.colleague
+    }
+}
+
+/// Servizi di posta per tutti: chi scrive da lì non è un collega solo perché
+/// anche la casella è lì.
+const PUBLIC_DOMAINS: &[&str] = &[
+    "gmail.com", "googlemail.com", "outlook.com", "outlook.it", "hotmail.com", "hotmail.it", "live.com", "live.it",
+    "msn.com", "yahoo.com", "yahoo.it", "icloud.com", "me.com", "mac.com", "libero.it", "virgilio.it", "alice.it",
+    "tim.it", "tin.it", "tiscali.it", "fastwebnet.it", "email.it", "inwind.it", "iol.it", "aruba.it", "pec.it",
+    "legalmail.it", "postecert.it", "poste.it", "proton.me", "protonmail.com", "gmx.com", "gmx.it", "gmx.net",
+];
+
+/// Il mittente scrive dallo stesso dominio della casella (`own`), se non è un
+/// servizio di posta per tutti né una casella PEC.
+pub fn colleague(from: &str, own: &str) -> bool {
+    let domain = |a: &str| a.trim().rsplit_once('@').map(|(_, d)| d.trim().to_lowercase()).filter(|d| d.contains('.'));
+    match (domain(from), domain(own)) {
+        (Some(f), Some(o)) => f == o && !PUBLIC_DOMAINS.contains(&o.as_str()) && !o.starts_with("pec."),
+        _ => false,
+    }
+}
+
 // ---- archivio delle domande ----
 
 pub struct Jev {
@@ -207,14 +253,14 @@ impl Jev {
         key: &str,
         questions: &[Question],
         m: &Incoming,
-        in_contacts: bool,
+        who: Sender,
     ) -> std::result::Result<Evaluation, client::Failure> {
-        let state = state_text(m, in_contacts);
+        let state = state_text(m, who);
         let reply = client::ask(&self.http, &self.endpoint, key, &state, &questions_json(questions)).await?;
         let outcomes: Vec<Outcome> =
-            questions.iter().map(|q| read_outcome(q, reply.answers.get(&wire_id(q)), in_contacts)).collect();
+            questions.iter().map(|q| read_outcome(q, reply.answers.get(&wire_id(q)), who.known())).collect();
         Ok(Evaluation {
-            actions: actions(questions, &outcomes, in_contacts),
+            actions: actions(questions, &outcomes, who),
             outcomes,
             model: reply.model,
             tokens: reply.input_tokens,
@@ -437,13 +483,20 @@ fn levels(q: &Question) -> Vec<String> {
 }
 
 /// Il messaggio come lo legge Jev.
-pub fn state_text(m: &Incoming, in_contacts: bool) -> String {
+pub fn state_text(m: &Incoming, who: Sender) -> String {
     let person = |(name, addr): &(String, String)| {
         if name.trim().is_empty() { addr.clone() } else { format!("{} <{addr}>", name.trim()) }
     };
     let mut s = format!("Da: {}", person(&m.from));
-    if in_contacts {
-        s.push_str(" (è nella rubrica)");
+    let notes: Vec<&str> = [
+        (who.colleague, "un collega: scrive dallo stesso dominio della mia casella"),
+        (who.contact, "è nella rubrica"),
+    ]
+    .into_iter()
+    .filter_map(|(on, note)| on.then_some(note))
+    .collect();
+    if !notes.is_empty() {
+        s.push_str(&format!(" ({})", notes.join("; ")));
     }
     s.push('\n');
     if !m.recipients.is_empty() {
@@ -584,13 +637,14 @@ fn probabilities(q: &Question, v: Option<&Value>) -> Vec<Prob> {
     list
 }
 
-/// La soglia che vale per questo mittente.
-fn threshold(q: &Question, in_contacts: bool) -> f64 {
-    if in_contacts { q.contact_threshold.unwrap_or(q.threshold) } else { q.threshold }
+/// La soglia che vale per questo mittente: per chi si conosce (rubrica o
+/// collega) quella della rubrica, se c'è.
+fn threshold(q: &Question, known: bool) -> f64 {
+    if known { q.contact_threshold.unwrap_or(q.threshold) } else { q.threshold }
 }
 
-pub fn read_outcome(q: &Question, v: Option<&Value>, in_contacts: bool) -> Outcome {
-    let threshold = threshold(q, in_contacts);
+pub fn read_outcome(q: &Question, v: Option<&Value>, known: bool) -> Outcome {
+    let threshold = threshold(q, known);
     let mut o = Outcome {
         question_id: q.id.clone(),
         question: q.name.clone(),
@@ -666,6 +720,10 @@ pub struct Actions {
     pub by: Vec<String>,
     /// Domande incerte che tengono il messaggio in Posta in arrivo.
     pub held: Vec<String>,
+    /// Risposta sicura che avrebbe tolto da Posta in arrivo la mail di un
+    /// collega, come «Pubblicità»: le risposte con una reazione per la rubrica
+    /// non spostano mai la posta dei colleghi, che resta lì da leggere.
+    pub colleague: Option<String>,
 }
 
 impl Actions {
@@ -678,23 +736,30 @@ impl Actions {
 /// vince, la scadenza più vicina vince, l'inizio del titolo lo dà la prima.
 /// Per chi è in rubrica vale la reazione più morbida della risposta, se c'è.
 /// Se una domanda che trattiene il messaggio è incerta, niente spostamenti e
-/// niente «letto»: la mail resta in Posta in arrivo da guardare.
-pub fn actions(questions: &[Question], outcomes: &[Outcome], in_contacts: bool) -> Actions {
+/// niente «letto»: la mail resta in Posta in arrivo da guardare. Lo stesso per
+/// un collega a cui tocca una risposta con la reazione per la rubrica (spam,
+/// pubblicità): quello che manda un collega non sparisce dalla posta in arrivo.
+pub fn actions(questions: &[Question], outcomes: &[Outcome], who: Sender) -> Actions {
+    let chosen = |q: &Question, o: &Outcome| -> Option<Answer> {
+        o.answer.as_ref().filter(|_| o.sure).and_then(|l| q.answers.iter().find(|a| &a.label == l)).cloned()
+    };
     let mut out = Actions {
         held: questions.iter().zip(outcomes).filter(|(q, o)| q.hold && !o.sure).map(|(q, _)| q.name.clone()).collect(),
+        colleague: questions
+            .iter()
+            .zip(outcomes)
+            .filter(|_| who.colleague)
+            .find_map(|(q, o)| chosen(q, o).filter(|a| a.contacts.is_some()).map(|a| a.label)),
         ..Default::default()
     };
-    let held = !out.held.is_empty();
+    let held = !out.held.is_empty() || out.colleague.is_some();
     // Le domande che danno solo scadenza o titolo contano se poi il da fare nasce.
     let mut todo_help: Vec<String> = Vec::new();
     for (q, o) in questions.iter().zip(outcomes) {
-        if !o.sure {
-            continue;
-        }
-        let Some(a) = o.answer.as_ref().and_then(|l| q.answers.iter().find(|a| &a.label == l)) else {
+        let Some(a) = chosen(q, o) else {
             continue;
         };
-        let mut r = a.reaction(in_contacts);
+        let mut r = a.reaction(who.known());
         if held {
             r.move_to = None;
             r.mark_read = false;
@@ -795,13 +860,13 @@ impl PassJev {
 
 /// Le domande su un messaggio appena arrivato: le azioni da unire a quelle
 /// delle regole e il risultato, da completare con l'esito delle azioni.
-pub async fn on_arrival(state: &AppState, pass: &mut PassJev, m: &Incoming, in_contacts: bool, uid: u32) -> (Actions, JevLog) {
+pub async fn on_arrival(state: &AppState, pass: &mut PassJev, m: &Incoming, who: Sender, uid: u32) -> (Actions, JevLog) {
     let mut log = log_entry(m, uid, "live");
     if let Some(why) = &pass.broken {
         log.errors.push(format!("Non chiesto a Jev: {why}"));
         return (Actions::default(), log);
     }
-    match state.jev.evaluate(&pass.key, &pass.questions, m, in_contacts).await {
+    match state.jev.evaluate(&pass.key, &pass.questions, m, who).await {
         Ok(ev) => {
             fill(&mut log, &ev);
             note_asked(state, &pass.account, uid);
@@ -880,8 +945,8 @@ pub async fn try_inbox(app: &AppHandle, state: &AppState, acc: &Account, questio
         };
         let Ok(m) = rules::incoming(&raw) else { continue };
         let mut log = log_entry(&m, s.uid, "trial");
-        let in_contacts = contacts.contains(&m.from.1.to_lowercase());
-        match state.jev.evaluate(&key, questions, &m, in_contacts).await {
+        let who = Sender::new(&m.from.1, &acc.email, &contacts);
+        match state.jev.evaluate(&key, questions, &m, who).await {
             Ok(ev) => {
                 fill(&mut log, &ev);
                 note_asked(state, &acc.id, s.uid);
@@ -1049,7 +1114,7 @@ pub async fn test_key(state: &AppState) -> Result<KeyTest> {
     let started = std::time::Instant::now();
     let ev = state
         .jev
-        .evaluate(&key, std::slice::from_ref(&q), &m, false)
+        .evaluate(&key, std::slice::from_ref(&q), &m, Sender::default())
         .await
         .map_err(|f| anyhow!("{}", capitalize(&f.text())))?;
     let o = &ev.outcomes[0];

@@ -21,7 +21,11 @@ delle caselle aziendali, senza il resto di Outlook.
   (Download di partenza) senza sovrascrivere niente: un nome già presente diventa "nome (2).pdf".
 - **Scrittura**: nuovo messaggio, rispondi, rispondi a tutti, inoltra (con gli allegati originali), Cc e Ccn,
   allegati da pulsante o trascinandoli sulla finestra, suggerimento degli indirizzi già visti. Dopo l'invio la
-  copia va in "Posta inviata".
+  copia va in "Posta inviata". **Rispondi** scrive al mittente e tiene le persone in Cc dell'originale (e in Ccn,
+  quando il messaggio le dice: succede nelle copie dei messaggi mandati); la freccia incorporata nel tasto apre il
+  menu con **Rispondi senza Cc e Ccn**, solo al mittente. "Rispondi a tutti" aggiunge gli altri destinatari.
+  Nei campi A, Cc e Ccn ogni indirizzo è un'etichetta con la sua × per toglierlo (rossa se l'indirizzo non è
+  valido); virgola, punto e virgola o Invio chiudono quello scritto, Backspace a campo vuoto riapre l'ultimo.
 - **Bozze**: "Salva bozza" (o `Ctrl+S`) mette il messaggio nella cartella Bozze del server, che si crea se manca;
   chiudendo un messaggio non inviato si può salvarlo in Bozze, scartarlo o continuare. Ogni salvataggio sostituisce
   la versione di prima, con gli allegati (quelli scelti sul PC e quelli dell'inoltro) dentro la bozza. In Bozze
@@ -120,14 +124,21 @@ delle caselle aziendali, senza il resto di Outlook.
   - **Reazione per chi è in rubrica**: ogni risposta può avere una reazione diversa quando il mittente è nella
     rubrica (di solito più morbida), e ogni domanda una soglia diversa per loro (di solito più alta). A Jev il
     mittente arriva con «(è nella rubrica)».
+  - **Colleghi**: chi scrive dallo stesso dominio della casella (non Gmail, Libero, Outlook e simili, non le PEC)
+    è un collega. Conta come in rubrica (stessa soglia) e a Jev arriva con «(un collega: …)». Se a un collega
+    tocca una risposta con la reazione per la rubrica, come spam o pubblicità, la mail non esce da Posta in
+    arrivo e resta da leggere: capita quando un collega gira un volantino o una bozza da controllare. Nei
+    risultati: «Resta in Posta in arrivo: per Jev è «Pubblicità», ma la manda un collega».
   - **Da fare da Jev**: l'azione «Aggiungi ai da fare» crea un da fare dalla mail. Scadenza (giorni dall'arrivo)
     e inizio del titolo stanno sulle risposte e valgono anche se il da fare lo crea un'altra domanda: la scadenza
     più vicina vince, il titolo lo dà la prima. Jev non scrive testo, quindi «che cosa» ed «entro quando» sono
     domande a scelta. Niente da fare per una mail finita in Posta indesiderata.
   - **Domande consigliate** (un pulsante), per tenere vuota Posta in arrivo: «Spam e pubblicità» (spam → Posta
     indesiderata e pubblicità → Promozioni, già letti; offerte con dati pensati per te → Offerte; posta normale →
-    Archivio, da leggere; con chi è in rubrica soglia 90% e spam e pubblicità in Promozioni da leggere) più «Da
-    fare: c'è qualcosa?», «Da fare: che cosa» (inizio del titolo) e «Da fare: entro quando» (scadenza). «Spam e
+    Archivio, da leggere; con chi è in rubrica soglia 90% e spam e pubblicità in Promozioni da leggere; quello che
+    gira un collega è posta normale anche se dentro c'è pubblicità) più «Da fare: c'è qualcosa?» (anche
+    «guardare o controllare qualcosa che mi mandano»), «Da fare: che cosa» (inizio del titolo, con «Controllare»)
+    e «Da fare: entro quando» (scadenza). «Spam e
     pubblicità» e «Da fare: c'è qualcosa?» hanno la spunta «resta in Posta in arrivo se incerto», così lì restano
     solo le mail incerte. Crea le cartelle Promozioni, Offerte e Archivio se mancano (l'archivio della casella, se
     c'è, va bene); premuto di nuovo rifà le domande con lo stesso nome invece di raddoppiarle.
@@ -430,6 +441,14 @@ Anthropic, e Postamon dà loro i suoi strumenti con il Model Context Protocol (M
   lo toglie finché resta aperto; aprendone un altro si torna alla regola. «Segui il messaggio aperto» accende o
   spegne la regola (si ricorda, `localStorage`): spenta, Claude vede solo la casella e un messaggio glielo si fa
   vedere con «Includi».
+- **Claude mentre scrivi**: «Apri Claude» nel piede della finestra di scrittura apre il pannello accanto (la
+  finestra si ferma al suo bordo e non perde niente, né aprendolo né chiudendolo). Finché il pannello è aperto
+  Claude vede casella, destinatari, oggetto e testo del messaggio in scrittura (nota [Postamon] e
+  `current_message`), e la riga sopra la casella di testo dice «In scrittura: …».
+- **Bozze con Claude**: `edit_draft` senza uid cambia i campi del messaggio in scrittura sotto gli occhi
+  dell'utente (che poi lo invia lui); con uid cambia una bozza salvata in Bozze, che Postamon risalva con gli
+  allegati (nuovo uid). `send_draft` invia una bozza salvata dopo la conferma, come `send_email`, e la toglie da
+  Bozze. La bozza aperta nella finestra di scrittura non si tocca sul server.
 - **Claude Desktop e Claude Code**: «Collega», nelle impostazioni del pannello, aggiunge Postamon ai loro server MCP
   (`claude_desktop_config.json`, con una copia di sicurezza, e `claude mcp add --scope user`). Avviano
   `postamon.exe --mcp <cartella dei dati>`, che risponde da solo a `initialize` e `tools/list` e passa le chiamate

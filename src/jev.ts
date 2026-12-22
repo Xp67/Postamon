@@ -118,8 +118,10 @@ export interface RecommendedFolders {
 /**
  * Le domande consigliate, per tenere vuota Posta in arrivo: ogni mail di cui
  * Jev è sicuro va in una cartella (spam, pubblicità, offerte per me, archivio)
- * e lì restano solo le incerte. Con chi è in rubrica è più morbido. Poi le tre
- * domande che fanno nascere un da fare con titolo e scadenza.
+ * e lì restano solo le incerte. Con chi è in rubrica è più morbido, e quello
+ * che gira un collega è posta normale anche se è pubblicità (in ogni caso il
+ * motore non sposta mai spam e pubblicità dei colleghi). Poi le tre domande che
+ * fanno nascere un da fare con titolo e scadenza.
  */
 export function recommendedQuestions({ promo, offers, archive, junk }: RecommendedFolders): JevQuestion[] {
   // Per chi è in rubrica: in Promozioni ma da leggere (e quindi con l'avviso).
@@ -134,7 +136,9 @@ export function recommendedQuestions({ promo, offers, archive, junk }: Recommend
       "Che tipo di messaggio è? Separa la posta che mi serve dalla pubblicità e dallo spam. Una comunicazione " +
       "commerciale vale come «Offerta per me» solo se contiene dati concreti pensati per me o per la mia azienda: " +
       "prezzi o condizioni su prodotti che ho chiesto o comprato, un preventivo, il mio codice cliente, le scadenze " +
-      "dei miei contratti. Se è la stessa per tutti è «Pubblicità».",
+      "dei miei contratti. Se è la stessa per tutti è «Pubblicità». Quello che mi manda o mi inoltra un collega " +
+      "(lo dice la riga «Da:») è «Posta normale» anche se dentro c'è pubblicità: di solito me lo gira da guardare " +
+      "o da controllare.",
     answers: [
       answer(
         "Spam",
@@ -153,7 +157,7 @@ export function recommendedQuestions({ promo, offers, archive, junk }: Recommend
       ),
       answer(
         "Posta normale",
-        "messaggi scritti da persone (clienti, fornitori, colleghi), ordini, fatture, consegne, avvisi su account e pagamenti che mi riguardano",
+        "messaggi scritti da persone (clienti, fornitori, colleghi), anche quando un collega mi gira una pubblicità o una bozza da guardare; ordini, fatture, consegne, avvisi su account e pagamenti che mi riguardano",
         { moveTo: archive },
       ),
     ],
@@ -169,7 +173,9 @@ export function recommendedQuestions({ promo, offers, archive, junk }: Recommend
     kind: "noul",
     instructions:
       "In questa mail qualcuno mi chiede di fare qualcosa, o c'è un impegno da non dimenticare: rispondere con " +
-      "informazioni, preparare un preventivo, pagare, chiamare, spedire, firmare, presentarmi a un appuntamento.",
+      "informazioni, preparare un preventivo, pagare, chiamare, spedire, firmare, presentarmi a un appuntamento, " +
+      "guardare o controllare qualcosa che mi mandano. Se un collega mi gira una pubblicità, una bozza o un testo, " +
+      "anche senza scrivere niente, vuole che lo guardi: è «Sì».",
     answers: [
       answer("Sì", "c'è un'azione che tocca a me", { todo: true }),
       answer("No", "è solo informativa o pubblicitaria, un ringraziamento o una conferma che non chiede niente"),
@@ -191,6 +197,9 @@ export function recommendedQuestions({ promo, offers, archive, junk }: Recommend
       answer("Chiamare", "telefonare o richiamare qualcuno", { todoTitle: "Chiamare" }),
       answer("Spedire o consegnare", "spedire, consegnare o ritirare merce o documenti", { todoTitle: "Spedire" }),
       answer("Appuntamento", "presentarmi a un incontro, una visita o un evento", { todoTitle: "Appuntamento" }),
+      answer("Controllare", "guardare, controllare o approvare qualcosa che mi mandano: una bozza, una grafica, una pubblicità, un testo", {
+        todoTitle: "Controllare",
+      }),
       answer("Altro", "un'altra cosa, o nessuna"),
     ],
     threshold: 0.6,

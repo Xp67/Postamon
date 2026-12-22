@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ChevronDown,
@@ -10,6 +11,7 @@ import {
   Save,
   Send,
   Signature as SignatureIcon,
+  Sparkles,
   TriangleAlert,
   X,
 } from "lucide-react";
@@ -18,6 +20,7 @@ import {
   errorText,
   type Account,
   type Attachment,
+  type ComposeContext,
   type DraftRef,
   type FileInfo,
   type MsgRef,
@@ -61,6 +64,22 @@ interface Props {
   onSent: (report: SendReport, draft: MsgRef | null) => void;
   /** Salvato in Bozze (`saved` assente se il server non l'ha ritrovata); `previous` è la versione tolta. */
   onDraftSaved: (saved: MsgRef | null, previous: MsgRef | null, closing: boolean) => void;
+  /** Apre il pannello Claude accanto, senza chiudere la scrittura. */
+  onOpenClaude: () => void;
+  /** Il pannello Claude è aperto: la finestra gli lascia lo spazio a destra (px dal bordo). */
+  claudeInset: number | null;
+  /** Il messaggio com'è adesso, e la bozza salvata da cui viene, per Claude. */
+  onLive: (live: ComposeContext, draft: MsgRef | null) => void;
+}
+
+/** Campi che Claude cambia con edit_draft nel messaggio in scrittura. */
+interface ClaudeEdit {
+  to?: string;
+  cc?: string;
+  bcc?: string;
+  subject?: string;
+  body?: string;
+  attachments?: string[];
 }
 
 /** Quello che conta per sapere se ci sono modifiche da salvare. */
@@ -81,7 +100,7 @@ const snapshotKey = (s: Snapshot) => JSON.stringify(s);
 /** Oltre questa soglia molti server dei destinatari rifiutano il messaggio. */
 const RECIPIENT_LIMIT = 20 * 1024 * 1024;
 
-export function Compose({ accounts, initial, onClose, onSent, onDraftSaved }: Props) {
+export function Compose({ accounts, initial, onClose, onSent, onDraftSaved, onOpenClaude, claudeInset, onLive }: Props) {
   const [accountId, setAccountId] = useState(initial.accountId);
   const [to, setTo] = useState(initial.to);
   const [cc, setCc] = useState(initial.cc);
@@ -156,6 +175,28 @@ export function Compose({ accounts, initial, onClose, onSent, onDraftSaved }: Pr
       setError(errorText(e));
     }
   };
+
+  // Claude vede il messaggio com'è adesso (destinatari, oggetto, testo).
+  useEffect(() => {
+    onLive({ accountId, to, cc, bcc, subject, body }, draft);
+    // onLive cambia a ogni giro dell'app: conta solo il contenuto.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountId, to, cc, bcc, subject, body, draft]);
+
+  // Modifiche chieste a Claude (edit_draft senza uid): arrivano nei campi, sotto gli occhi dell'utente.
+  useEffect(() => {
+    const unlisten = listen<ClaudeEdit>("claude-compose-edit", ({ payload }) => {
+      if (payload.to !== undefined) setTo(payload.to);
+      if (payload.cc !== undefined) setCc(payload.cc);
+      if (payload.bcc !== undefined) setBcc(payload.bcc);
+      if (payload.cc || payload.bcc) setShowCopies(true);
+      if (payload.subject !== undefined) setSubject(payload.subject);
+      if (payload.body !== undefined) setBody(payload.body);
+      if (payload.attachments?.length) void addPaths(payload.attachments);
+    });
+    return () => void unlisten.then((f) => f());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (initial.attachments?.length) void addPaths(initial.attachments);
@@ -304,7 +345,7 @@ export function Compose({ accounts, initial, onClose, onSent, onDraftSaved }: Pr
   const title = initial.reply ? "Risposta" : forwarded ? "Inoltro" : "Nuovo messaggio";
 
   return (
-    <div className="overlay">
+    <div className="overlay" style={claudeInset !== null ? { right: claudeInset } : undefined}>
       <div className="dialog compose" onKeyDown={onKey} style={{ position: "relative" }}>
         <div className="dialog-head">
           <h3>
@@ -516,6 +557,14 @@ export function Compose({ accounts, initial, onClose, onSent, onDraftSaved }: Pr
             {savingDraft ? <LoaderCircle className="spin" /> : <Save />}
             {savingDraft ? "Salvataggio…" : "Salva bozza"}
           </button>
+          <button
+            className="btn"
+            onClick={onOpenClaude}
+            title="Apri Claude accanto: vede destinatari, oggetto e testo di questo messaggio"
+          >
+            <Sparkles />
+            Apri Claude
+          </button>
           <span className="grow" />
           {savedAt && !dirty && (
             <span className="compose-saved">
@@ -530,7 +579,51 @@ export function Compose({ accounts, initial, onClose, onSent, onDraftSaved }: Pr
   );
 }
 
-/** Campo indirizzi con i suggerimenti presi dalla posta già ricevuta. */
+/**
+ * Divide "Mario <m@x.it>, \"Rossi, Anna\" <a@x.it>; b@x.it" sulle virgole e sui
+ * punti e virgola fuori da virgolette e < >, come fa il motore all'invio.
+ */
+function splitAddresses(value: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let quoted = false;
+  let angle = false;
+  for (const c of value) {
+    if (c === '"') quoted = !quoted;
+    else if (c === "<" && !quoted) angle = true;
+    else if (c === ">" && !quoted) angle = false;
+    else if ((c === "," || c === ";") && !quoted && !angle) {
+      out.push(current);
+      current = "";
+      continue;
+    }
+    current += c;
+  }
+  out.push(current);
+  return out;
+}
+
+const joinAddresses = (list: string[]) =>
+  list
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(", ");
+
+/** Nome da mostrare nell'etichetta (l'indirizzo se manca) e indirizzo. */
+function addressParts(entry: string): { label: string; address: string } {
+  const m = entry.match(/^\s*"?([^"<]*?)"?\s*<([^>]*)>\s*$/);
+  if (m) return { label: m[1].trim() || m[2].trim(), address: m[2].trim() };
+  return { label: entry.trim(), address: entry.trim() };
+}
+
+const looksLikeAddress = (address: string) => /^[^\s@<>,;"]+@[^\s@<>,;"]+$/.test(address);
+
+/**
+ * Campo indirizzi: ogni indirizzo completo è un'etichetta con la sua × per
+ * toglierlo; si scrive in coda, con i suggerimenti presi dalla posta già
+ * ricevuta. Virgola, punto e virgola, Invio o uscire dal campo chiudono
+ * l'indirizzo scritto; Backspace a campo vuoto riapre l'ultimo per correggerlo.
+ */
 function AddressField({
   label,
   value,
@@ -544,20 +637,30 @@ function AddressField({
   autoFocus?: boolean;
   children?: React.ReactNode;
 }) {
+  const [text, setText] = useState("");
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [active, setActive] = useState(0);
   const [focused, setFocused] = useState(false);
-  const lastToken = value.split(/[,;]/).pop()?.trim() ?? "";
+  const input = useRef<HTMLInputElement>(null);
+
+  const tokens = splitAddresses(value)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  // Quello che si sta scrivendo è l'ultimo pezzo del valore; il resto sono etichette.
+  const typing = text.trim() !== "" && tokens[tokens.length - 1] === text.trim();
+  const chips = typing ? tokens.slice(0, -1) : tokens;
+  const current = typing ? text : "";
+  const query = current.trim();
 
   useEffect(() => {
-    if (lastToken.length < 2) {
+    if (query.length < 2) {
       setSuggestions([]);
       return;
     }
     let alive = true;
     const t = window.setTimeout(() => {
       api
-        .contacts(lastToken)
+        .contacts(query)
         .then((list) => {
           if (alive) {
             setSuggestions(list.filter((s) => !value.includes(s)));
@@ -571,49 +674,126 @@ function AddressField({
       window.clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastToken]);
+  }, [query]);
+
+  const update = (nextChips: string[], nextText: string) => {
+    setText(nextText);
+    onChange(joinAddresses([...nextChips, nextText]));
+  };
+
+  const write = (raw: string) => {
+    const parts = splitAddresses(raw.trimStart());
+    const done = parts.slice(0, -1).map((p) => p.trim()).filter(Boolean);
+    update([...chips, ...done], parts[parts.length - 1].trimStart());
+  };
+
+  // L'indirizzo scritto diventa un'etichetta (il valore non cambia).
+  const commit = () => {
+    if (query) update([...chips, query], "");
+  };
 
   const pick = (s: string) => {
-    const cut = Math.max(value.lastIndexOf(","), value.lastIndexOf(";"));
-    const head = cut >= 0 ? value.slice(0, cut + 1) + " " : "";
-    onChange(`${head}${s}, `);
+    update([...chips, s], "");
     setSuggestions([]);
+    input.current?.focus();
+  };
+
+  const remove = (index: number) => {
+    update(
+      chips.filter((_, i) => i !== index),
+      current,
+    );
+    input.current?.focus();
   };
 
   const onKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (!suggestions.length) return;
-    if (e.key === "ArrowDown") {
+    if (suggestions.length) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActive((a) => Math.min(suggestions.length - 1, a + 1));
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActive((a) => Math.max(0, a - 1));
+        return;
+      }
+      if ((e.key === "Enter" && !e.ctrlKey) || e.key === "Tab") {
+        e.preventDefault();
+        pick(suggestions[active]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setSuggestions([]);
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.ctrlKey && query) {
       e.preventDefault();
-      setActive((a) => Math.min(suggestions.length - 1, a + 1));
-    } else if (e.key === "ArrowUp") {
+      commit();
+    } else if (e.key === "Tab" && query) {
+      commit();
+    } else if (e.key === "Backspace" && current === "" && chips.length > 0) {
       e.preventDefault();
-      setActive((a) => Math.max(0, a - 1));
-    } else if (e.key === "Enter" || e.key === "Tab") {
-      e.preventDefault();
-      pick(suggestions[active]);
-    } else if (e.key === "Escape") {
-      e.stopPropagation();
-      setSuggestions([]);
+      update(chips.slice(0, -1), chips[chips.length - 1]);
     }
   };
 
   return (
     <div className="field">
-      <label>{label}</label>
-      <input
-        value={value}
-        autoFocus={autoFocus}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={onKey}
-        onFocus={() => setFocused(true)}
-        onBlur={() => window.setTimeout(() => setFocused(false), 150)}
-        spellCheck={false}
-      />
+      <label onClick={() => input.current?.focus()}>{label}</label>
+      <div className="address-box" onMouseDown={(e) => e.target === e.currentTarget && e.preventDefault()} onClick={() => input.current?.focus()}>
+        {chips.map((entry, i) => {
+          const { label: name, address } = addressParts(entry);
+          return (
+            <span
+              key={`${i}-${entry}`}
+              className={`address-chip ${looksLikeAddress(address) ? "" : "invalid"}`}
+              title={looksLikeAddress(address) ? entry : `${entry}: indirizzo non valido`}
+            >
+              <span className="address-chip-name">{name}</span>
+              <button
+                type="button"
+                aria-label={`Togli ${entry}`}
+                title={`Togli ${address}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  remove(i);
+                }}
+              >
+                <X />
+              </button>
+            </span>
+          );
+        })}
+        <input
+          ref={input}
+          value={current}
+          aria-label={label}
+          autoFocus={autoFocus}
+          onChange={(e) => write(e.target.value)}
+          onKeyDown={onKey}
+          onFocus={() => setFocused(true)}
+          onBlur={() =>
+            window.setTimeout(() => {
+              setFocused(false);
+              setText((t) => (t.trim() && document.activeElement !== input.current ? "" : t));
+            }, 150)
+          }
+          spellCheck={false}
+        />
+      </div>
       {children ?? <span />}
       {focused && suggestions.length > 0 && (
         <div className="suggestions">
           {suggestions.map((s, i) => (
-            <button key={s} className={i === active ? "active" : ""} onMouseDown={(e) => e.preventDefault()} onClick={() => pick(s)}>
+            <button
+              key={s}
+              className={i === active ? "active" : ""}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => pick(s)}
+            >
               {s}
             </button>
           ))}
