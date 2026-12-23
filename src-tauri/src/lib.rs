@@ -227,6 +227,7 @@ pub fn run() {
             commands::rules_get,
             commands::rules_save,
             commands::rules_log,
+            commands::sorting_report,
             commands::rule_apply_existing,
             commands::outlook_rules,
             jev::commands::jev_get,

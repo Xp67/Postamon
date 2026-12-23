@@ -794,7 +794,49 @@ export type ClaudeRequest = { id: number; client: string } & (
       };
     }
   | { kind: "addon-uninstall"; detail: { addon: { id: string; name: string; developerMode: boolean } } }
+  | {
+      kind: "settings";
+      detail: {
+        account: string;
+        /** `jev`: domande di Jev; `rules`: regole e risposte automatiche. */
+        area: "jev" | "rules";
+        /** Che cosa cambia e perché, detto da Claude. */
+        reason: string | null;
+        changes: SettingsChange[];
+      };
+    }
 );
+
+/** Una modifica allo smistamento chiesta da Claude. */
+export interface SettingsChange {
+  kind: "added" | "removed" | "changed" | "order";
+  /** «Domanda», «Regola», «Risposta automatica». */
+  what: string;
+  name: string;
+  /** Una riga per campo cambiato. */
+  lines: string[];
+  /** Inoltri, cestino, risposte che partono da sole. */
+  warnings: string[];
+}
+
+/** Come regole e Jev trattano un messaggio. */
+export interface SortingReport {
+  account: string;
+  /** Dov'è adesso. */
+  folder: string;
+  subject: string;
+  from: string;
+  inContacts: boolean;
+  colleague: boolean;
+  /** Le regole che valgono, in ordine. */
+  rules: string[];
+  ruleActions: { moveTo: string | null; delete: boolean; forwardTo: string[]; markRead: boolean; flag: boolean };
+  /** Le regole spostano o cestinano il messaggio: Jev non si chiama. */
+  rulesDecide: boolean;
+  jevQuestions: number;
+  /** Che cosa ha risposto Jev su questo messaggio, dal più recente. */
+  jevPast: { at: string; status: JevStatus; outcomes: JevOutcome[] | null; actions: Partial<JevActions> | null }[];
+}
 
 export type ClaudeAnswer = "accept" | "reject" | "edit";
 
@@ -839,6 +881,9 @@ export const api = {
   rules: (accountId: string) => invoke<MailRules>("rules_get", { accountId }),
   saveRules: (accountId: string, rules: MailRules) => invoke<MailRules>("rules_save", { accountId, rules }),
   rulesLog: (accountId: string) => invoke<RuleLogEntry[]>("rules_log", { accountId }),
+  /** Come regole e Jev trattano un messaggio, senza chiedere niente a Jev. */
+  sortingReport: (accountId: string, folder: string, uid: number) =>
+    invoke<SortingReport>("sorting_report", { accountId, folder, uid }),
   applyRuleToExisting: (accountId: string, ruleId: string, dryRun: boolean) =>
     invoke<ExistingResult>("rule_apply_existing", { accountId, ruleId, dryRun }),
   outlookRules: (accountId: string) => invoke<{ stores: OutlookRuleStore[] }>("outlook_rules", { accountId }),
@@ -1016,6 +1061,16 @@ export function claudeToolText(name: string, input: Record<string, unknown> | nu
       return "Controlla una conferma";
     case "open_in_postamon":
       return "Ti mostra qualcosa in Postamon";
+    case "get_jev_settings":
+      return "Guarda le domande di Jev";
+    case "save_jev_settings":
+      return "Chiede di cambiare le domande di Jev";
+    case "get_mail_rules":
+      return "Guarda regole e risposte automatiche";
+    case "save_mail_rules":
+      return "Chiede di cambiare regole e risposte automatiche";
+    case "test_sorting":
+      return input?.ask_jev || input?.questions ? "Prova lo smistamento con Jev" : "Prova lo smistamento";
     case "list_addons":
       return "Guarda gli add-on";
     case "install_addon":

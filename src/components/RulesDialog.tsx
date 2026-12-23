@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   CalendarRange,
@@ -106,6 +106,23 @@ export function RulesDialog({ account, folders, initial, onClose, onSaved, onFol
   }, []);
 
   const dirty = !same(saved, draft);
+
+  // Claude ha salvato regole o risposte (dopo la conferma): si vedono subito, a meno
+  // di modifiche non salvate qui, che restano e lo dicono.
+  const dirtyNow = useRef(dirty);
+  dirtyNow.current = dirty;
+  useEffect(() => {
+    const unlisten = listen<{ accountId: string }>("rules-changed", ({ payload }) => {
+      if (payload.accountId !== account.id) return;
+      void api.rules(account.id).then((loaded) => {
+        setSaved(loaded);
+        onSaved(loaded);
+        if (dirtyNow.current) setError("Claude ha appena salvato regole o risposte: se salvi qui, le tue modifiche sostituiscono le sue");
+        else setDraft(loaded);
+      });
+    });
+    return () => void unlisten.then((f) => f());
+  }, [account.id, onSaved]);
 
   const save = useCallback(
     async (cfg: MailRules | null = draft): Promise<boolean> => {

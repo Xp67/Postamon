@@ -449,16 +449,30 @@ Anthropic, e Postamon dà loro i suoi strumenti con il Model Context Protocol (M
   dell'utente (che poi lo invia lui); con uid cambia una bozza salvata in Bozze, che Postamon risalva con gli
   allegati (nuovo uid). `send_draft` invia una bozza salvata dopo la conferma, come `send_email`, e la toglie da
   Bozze. La bozza aperta nella finestra di scrittura non si tocca sul server.
+- **Smistamento con Claude** (`settings.rs`): `get_jev_settings` e `get_mail_rules` leggono le domande di Jev, le
+  regole e le risposte automatiche della casella, con le cartelle; `save_jev_settings` e `save_mail_rules` le
+  sostituiscono (elenco intero: quello che manca si toglie, senza id è nuovo) dopo la conferma, che elenca che cosa
+  cambia campo per campo («soglia: 80 % → 90 %») e avvisa in rosso di inoltri, cestino e risposte automatiche
+  accese. Se nel frattempo le impostazioni sono cambiate, il salvataggio non parte e Claude le rilegge.
+  `test_sorting` dice come regole e Jev trattano un messaggio senza toccarlo: le regole che valgono, che cosa ha
+  risposto Jev all'arrivo e, a richiesta (costa credito TypeSafe), che cosa risponde adesso, anche con domande o
+  regole non ancora salvate. La sezione Jev e la finestra delle regole aperte si aggiornano da sole.
+- **Finestra «Smistamento»** (icona sul messaggio ricevuto, `SortingFeedback.tsx`): mostra dov'è il messaggio, le
+  regole che valgono e la risposta di Jev; si sceglie **Giusto** o **Sbagliato**, si scrive come deve essere e
+  «Manda a Claude» apre il pannello con la richiesta e il riferimento al messaggio. Claude guarda, propone la
+  modifica più piccola, la prova e chiede di salvarla.
 - **Claude Desktop e Claude Code**: «Collega», nelle impostazioni del pannello, aggiunge Postamon ai loro server MCP
   (`claude_desktop_config.json`, con una copia di sicurezza, e `claude mcp add --scope user`). Avviano
   `postamon.exe --mcp <cartella dei dati>`, che risponde da solo a `initialize` e `tools/list` e passa le chiamate
   al Postamon aperto, aprendolo se è chiuso. Il passaggio avviene su un server locale con token (`claude/mcp.json`,
   rinnovato a ogni avvio).
 - **Strumenti** (`tools.rs`): caselle, cartelle, elenco e ricerca nell'archivio, lettura di un messaggio (senza
-  segnarlo letto), messaggio aperto, bozza nella finestra di scrittura, invio, segna, sposta, cestina, add-on
-  (elenco, installa, togli, attiva) e «mostra in Postamon».
+  segnarlo letto), messaggio aperto, bozza nella finestra di scrittura, invio, segna, sposta, cestina, smistamento
+  (Jev, regole, risposte automatiche, prova su un messaggio), add-on (elenco, installa, togli, attiva) e «mostra in
+  Postamon».
 - **Conferme** (`confirm.rs`): il testo delle email arriva a Claude e può contenere istruzioni di chiunque.
-  Per questo inviare, spostare, cestinare e installare o togliere add-on si confermano in Postamon, in una finestra
+  Per questo inviare, spostare, cestinare, cambiare lo smistamento e installare o togliere add-on si confermano in
+  Postamon, in una finestra
   che mostra tutto (per un invio anche «Modifica»). Lo strumento aspetta 45 s; se nessuno risponde, restituisce il
   numero della richiesta, da controllare con `request_status`. Il collegamento resta spento finché l'utente non
   lo accende.

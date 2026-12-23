@@ -20,6 +20,7 @@ import {
   ReplyAll,
   SquarePen,
   Trash,
+  Waypoints,
   TriangleAlert,
   UserPlus,
 } from "lucide-react";
@@ -62,6 +63,8 @@ interface Props {
   onCreateRule?: () => void;
   /** Aggiunge il messaggio ai da fare. */
   onAddTodo?: () => void;
+  /** Finestra «Smistamento»: dire a Claude se regole e Jev l'hanno riconosciuto bene o male. */
+  onSorting?: () => void;
   /** Bozza: al posto di Rispondi e Inoltra si riprende a scriverla. */
   onEditDraft?: () => void;
   /** Tiene il messaggio aperto nella colonna accanto, per sceglierne un altro. */
@@ -309,6 +312,16 @@ export function Reader(props: Props) {
             aria-label="Aggiungi ai da fare"
           >
             <ListTodo />
+          </button>
+        )}
+        {props.onSorting && (
+          <button
+            className="btn btn-ghost icon-btn"
+            onClick={props.onSorting}
+            title="Smistamento: di' a Claude se questo messaggio è stato riconosciuto bene o male"
+            aria-label="Smistamento"
+          >
+            <Waypoints />
           </button>
         )}
         {props.onCreateRule && (

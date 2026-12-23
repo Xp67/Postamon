@@ -334,6 +334,17 @@ pub fn rules_save(state: St<'_>, account_id: String, rules: MailRules) -> Res<Ma
     run().map_err(fail)
 }
 
+/// Come regole e Jev trattano un messaggio (finestra «Smistamento» del
+/// messaggio), senza chiedere niente a Jev.
+#[tauri::command]
+pub async fn sorting_report(state: St<'_>, account_id: String, folder: String, uid: u32) -> Res<claude::SortingReport> {
+    let run = async {
+        let acc = state.accounts.get(&account_id)?;
+        claude::sorting_report(&state, &acc, &folder, uid, None, None).await
+    };
+    run.await.map_err(fail)
+}
+
 #[tauri::command]
 pub fn rules_log(state: St<'_>, account_id: String) -> Res<Vec<RuleLog>> {
     state.store.rule_log(&account_id).map_err(fail)

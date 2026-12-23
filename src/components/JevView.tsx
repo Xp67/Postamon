@@ -152,6 +152,25 @@ export function JevView({ account, folders, onFolders, onToast }: Props) {
     [account.id],
   );
 
+  // Claude ha salvato le domande (dopo la conferma): si vedono subito, a meno di
+  // modifiche non salvate qui, che restano e lo dicono.
+  useEffect(() => {
+    const unlisten = listen<{ accountId: string }>("jev-changed", ({ payload }) => {
+      if (payload.accountId !== account.id) return;
+      void api.jevGet(account.id).then((loaded) => {
+        setSaved(loaded);
+        if (latest.current.dirty) {
+          setError("Claude ha appena salvato le domande: se salvi qui, le tue modifiche sostituiscono le sue");
+          return;
+        }
+        setDraft(loaded);
+        drafts.delete(account.id);
+        setQuestionId((id) => (loaded.questions.some((q) => q.id === id) ? id : (loaded.questions[0]?.id ?? null)));
+      });
+    });
+    return () => void unlisten.then((f) => f());
+  }, [account.id]);
+
   const loadLog = useCallback(async () => {
     try {
       setLog(await api.jevLog(account.id));

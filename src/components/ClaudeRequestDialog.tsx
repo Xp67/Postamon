@@ -1,9 +1,14 @@
 import type { ReactNode } from "react";
 import {
+  ArrowUpDown,
   File,
   FolderInput,
   LoaderCircle,
+  Minus,
+  Pencil,
+  Plus,
   Puzzle,
+  Save,
   Send,
   ShieldAlert,
   Sparkles,
@@ -12,7 +17,13 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react";
-import { permissionText, type ClaudeAnswer, type ClaudeMessageBrief, type ClaudeRequest } from "../api";
+import {
+  permissionText,
+  type ClaudeAnswer,
+  type ClaudeMessageBrief,
+  type ClaudeRequest,
+  type SettingsChange,
+} from "../api";
 import { fileSize, listDate } from "../format";
 
 interface Props {
@@ -40,6 +51,42 @@ function Messages({ list }: { list: ClaudeMessageBrief[] }) {
           </span>
         </li>
       ))}
+    </ul>
+  );
+}
+
+const CHANGE_ICON = { added: Plus, removed: Minus, changed: Pencil, order: ArrowUpDown };
+const CHANGE_WORD = { added: "Nuova", removed: "Tolta", changed: "Cambiata", order: "Ordine" };
+
+/** Le modifiche allo smistamento, una per domanda, regola o risposta. */
+function Changes({ list }: { list: SettingsChange[] }) {
+  return (
+    <ul className="claude-changes">
+      {list.map((c, i) => {
+        const Icon = CHANGE_ICON[c.kind];
+        return (
+          <li key={i} className={`claude-change ${c.kind}`}>
+            <div className="claude-change-head">
+              <Icon />
+              <span className="tag">{c.kind === "order" ? `Ordine: ${c.what.toLowerCase()}` : `${c.what} · ${CHANGE_WORD[c.kind].toLowerCase()}`}</span>
+              {c.name && <b>{c.name}</b>}
+            </div>
+            {c.warnings.map((w) => (
+              <p key={w} className="claude-request-warn">
+                <TriangleAlert />
+                {w}
+              </p>
+            ))}
+            {c.lines.length > 0 && (
+              <ul className="claude-change-lines selectable">
+                {c.lines.map((l, j) => (
+                  <li key={j}>{l}</li>
+                ))}
+              </ul>
+            )}
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -165,6 +212,27 @@ export function ClaudeRequestDialog({ request, total, busy, canEdit, onAnswer }:
         </div>
       );
       accept = { label: a.update ? "Aggiorna" : "Installa", icon: Puzzle };
+      break;
+    }
+    case "settings": {
+      const d = request.detail;
+      title =
+        d.area === "jev" ? "Claude vuole cambiare le domande di Jev" : "Claude vuole cambiare regole e risposte automatiche";
+      content = (
+        <div className="dialog-body">
+          <p className="claude-request-lead">
+            Nella casella {d.account}
+            {d.reason && (
+              <>
+                <br />
+                {d.reason}
+              </>
+            )}
+          </p>
+          <Changes list={d.changes} />
+        </div>
+      );
+      accept = { label: "Salva", icon: Save };
       break;
     }
     case "addon-uninstall":

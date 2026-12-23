@@ -63,6 +63,7 @@ import { Reader } from "./components/Reader";
 import { JevView } from "./components/JevView";
 import { TodoView } from "./components/TodoView";
 import { RulesDialog, type RulesOpen } from "./components/RulesDialog";
+import { SortingFeedback, type SortingVerdict } from "./components/SortingFeedback";
 import { SideSheet } from "./components/SideSheet";
 import { SignaturesDialog } from "./components/SignaturesDialog";
 import { Sidebar } from "./components/Sidebar";
@@ -123,6 +124,9 @@ export default function App() {
   const [signatureFor, setSignatureFor] = useState<Account | null>(null);
   const [mailRules, setMailRules] = useState<Record<string, MailRules>>({});
   const [rulesOpen, setRulesOpen] = useState<RulesOpen | null>(null);
+  // Finestra «Smistamento» di un messaggio e il messaggio che ne parte per Claude.
+  const [sortingOpen, setSortingOpen] = useState<(MessageKey & { subject: string; from: string }) | null>(null);
+  const [claudeAsk, setClaudeAsk] = useState<{ id: number; text: string } | null>(null);
   const [toast, setToast] = useState<{ text: string; kind: ToastKind } | null>(null);
   const [craftStatus, setCraftStatus] = useState<CraftStatus | null>(null);
   const [craftSetup, setCraftSetup] = useState(false);
@@ -729,6 +733,31 @@ export default function App() {
     };
   }, [composeOpen, claudeOpen, claudeMounted]);
 
+  // Claude può cambiare regole e domande di Jev: il numero delle risposte accese si aggiorna.
+  useEffect(() => {
+    const unlisten = listen<{ accountId: string }>("rules-changed", ({ payload }) => void loadRules(payload.accountId));
+    return () => void unlisten.then((f) => f());
+  }, [loadRules]);
+
+  /** Manda a Claude, nel pannello, quello che l'utente ha scritto nella finestra «Smistamento». */
+  const askSorting = (verdict: SortingVerdict, note: string) => {
+    if (!sortingOpen) return;
+    const s = sortingOpen;
+    const account = accounts?.find((a) => a.id === s.accountId);
+    const lines = [
+      verdict === "good"
+        ? "Questo messaggio è stato smistato bene: fai in modo che i messaggi come questo continuino a essere riconosciuti così."
+        : "Questo messaggio è stato smistato male: va riconosciuto in un altro modo.",
+    ];
+    if (note) lines.push(verdict === "good" ? `Che cosa tenere: ${note}` : `Come deve essere: ${note}`);
+    lines.push(
+      `Messaggio: «${s.subject || "(senza oggetto)"}» di ${s.from} (casella ${account?.email ?? s.accountId}, cartella ${s.folder}, uid ${s.uid}).`,
+    );
+    setClaudeAsk({ id: Date.now(), text: lines.join("\n") });
+    setSortingOpen(null);
+    if (!claudeOpen) toggleClaude();
+  };
+
   /** Apre il pannello Claude (dalla finestra di scrittura) e porta il cursore nella sua casella. */
   const openClaude = () => {
     if (!claudeOpen) toggleClaude();
@@ -1239,6 +1268,16 @@ export default function App() {
           setView("contacts");
         }}
         onAddTodo={key && message ? () => void addTodo(key) : undefined}
+        onSorting={
+          key && message && fromOther && roleOf(key) !== "drafts" && roleOf(key) !== "sent"
+            ? () =>
+                setSortingOpen({
+                  ...key,
+                  subject: message.subject,
+                  from: message.fromName ? `${message.fromName} <${message.fromAddr}>` : message.fromAddr,
+                })
+            : undefined
+        }
         onCreateRule={
           message && fromOther
             ? () =>
@@ -1439,6 +1478,8 @@ export default function App() {
             onRefresh={refreshClaude}
             openSubject={view === "mail" && opened ? opened.subject : null}
             composeSubject={composeOpen && composeLive ? composeLive.live.subject : null}
+            ask={claudeAsk}
+            onAsked={() => setClaudeAsk(null)}
             focused={claudeFocus}
             follow={claudeFollow}
             onFollow={followOpenMessage}
@@ -1533,6 +1574,18 @@ export default function App() {
           accountId={signatureFor.id}
           onClose={() => setSignatureFor(null)}
           onAccounts={setAccounts}
+        />
+      )}
+
+      {sortingOpen && (
+        <SortingFeedback
+          key={`${sortingOpen.accountId}/${sortingOpen.folder}/${sortingOpen.uid}`}
+          accountId={sortingOpen.accountId}
+          folder={sortingOpen.folder}
+          uid={sortingOpen.uid}
+          subject={sortingOpen.subject}
+          onSend={askSorting}
+          onClose={() => setSortingOpen(null)}
         />
       )}
 

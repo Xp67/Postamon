@@ -54,6 +54,9 @@ interface Props {
   openSubject: string | null;
   /** Oggetto del messaggio in scrittura: Claude lo vede mentre il pannello è aperto. */
   composeSubject: string | null;
+  /** Messaggio da mandare a Claude appena si può (dalla finestra «Smistamento»). */
+  ask: { id: number; text: string } | null;
+  onAsked: () => void;
   /** Claude vede il messaggio aperto (proposte rapide e «questo messaggio»). */
   focused: boolean;
   /** Claude segue da sé il messaggio che si apre. */
@@ -82,6 +85,8 @@ export function ClaudePanel({
   onRefresh,
   openSubject,
   composeSubject,
+  ask,
+  onAsked,
   focused,
   follow,
   onFollow,
@@ -215,6 +220,15 @@ export function ClaudePanel({
       updateLast((t) => ({ ...t, error: errorText(e) }));
     }
   };
+
+  // Un messaggio da fuori parte quando Claude è acceso e non sta già rispondendo.
+  useEffect(() => {
+    if (!ask || !status?.enabled || running) return;
+    onAsked();
+    void send(ask.text);
+    // `send` cambia a ogni render: conta solo quando arriva il messaggio.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ask, status?.enabled, running]);
 
   const stop = async () => {
     floor.current = generation.current + 1;

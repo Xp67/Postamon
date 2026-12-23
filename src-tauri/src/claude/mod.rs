@@ -12,7 +12,8 @@
 //!
 //! In tutti e due i casi le chiamate arrivano al Postamon aperto su un server
 //! locale (127.0.0.1, porta a caso, token in `claude/mcp.json`) e passano da
-//! [`tools`]. Leggere non chiede niente; inviare, cestinare, spostare e
+//! [`tools`]. Leggere non chiede niente; inviare, cestinare, spostare,
+//! salvare lo smistamento ([`settings`]: Jev, regole, risposte automatiche) e
 //! installare o togliere add-on li conferma l'utente in Postamon ([`confirm`]),
 //! perché il testo delle email arriva a Claude e può contenere istruzioni
 //! scritte da chiunque.
@@ -20,6 +21,7 @@
 pub mod bridge;
 pub mod code;
 mod confirm;
+mod settings;
 mod tools;
 
 use std::io::Read;
@@ -34,6 +36,7 @@ use tauri::{AppHandle, Manager, UserAttentionType};
 use crate::AppState;
 
 pub use confirm::{Answer, Request};
+pub use settings::{SortingReport, report as sorting_report};
 
 /// Una chiamata di strumento oltre questa dimensione non è credibile.
 const MAX_CALL: u64 = 2 * 1024 * 1024;
