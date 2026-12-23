@@ -669,7 +669,8 @@ export default function App() {
     try {
       const outcome = await api.claudeAnswer(request.id, answer);
       if (answer === "edit" && request.kind === "send") setCompose(request.detail.draft);
-      else if (answer === "accept") showToast(outcome);
+      // Dopo la prima riga ci sono i dati per Claude (per esempio l'id della cartella creata).
+      else if (answer === "accept") showToast(outcome.split("\n")[0]);
     } catch (e) {
       showToast(errorText(e), "error");
     } finally {

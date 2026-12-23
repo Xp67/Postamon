@@ -779,6 +779,8 @@ export type ClaudeRequest = { id: number; client: string } & (
       detail: { account: string; folder: string; destination: string; messages: ClaudeMessageBrief[] };
     }
   | { kind: "trash"; detail: { account: string; folder: string; permanent: boolean; messages: ClaudeMessageBrief[] } }
+  /** `folder`: nome sul server; `parent`: nome della cartella madre come lo vede l'utente. */
+  | { kind: "folder"; detail: { account: string; name: string; parent: string | null; folder: string } }
   | {
       kind: "addon-install";
       detail: {
@@ -1055,6 +1057,8 @@ export function claudeToolText(name: string, input: Record<string, unknown> | nu
       return "Segna dei messaggi";
     case "move_messages":
       return "Chiede di spostare dei messaggi";
+    case "create_folder":
+      return input?.name ? `Chiede di creare la cartella «${input.name}»` : "Chiede di creare una cartella";
     case "trash_messages":
       return "Chiede di cestinare dei messaggi";
     case "request_status":

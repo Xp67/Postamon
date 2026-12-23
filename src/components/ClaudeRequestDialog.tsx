@@ -3,6 +3,7 @@ import {
   ArrowUpDown,
   File,
   FolderInput,
+  FolderPlus,
   LoaderCircle,
   Minus,
   Pencil,
@@ -164,6 +165,25 @@ export function ClaudeRequestDialog({ request, total, busy, canEdit, onAnswer }:
         </div>
       );
       accept = { label: "Sposta", icon: FolderInput };
+      break;
+    case "folder":
+      title = "Claude vuole creare una cartella";
+      content = (
+        <div className="dialog-body">
+          <p className="claude-request-lead">
+            <b>{request.detail.name}</b>{" "}
+            {request.detail.parent ? (
+              <>
+                dentro <b>{request.detail.parent}</b>
+              </>
+            ) : (
+              "al primo livello"
+            )}
+            , nella casella {request.detail.account}
+          </p>
+        </div>
+      );
+      accept = { label: "Crea", icon: FolderPlus };
       break;
     case "trash": {
       const n = request.detail.messages.length;

@@ -449,6 +449,11 @@ Anthropic, e Postamon dà loro i suoi strumenti con il Model Context Protocol (M
   dell'utente (che poi lo invia lui); con uid cambia una bozza salvata in Bozze, che Postamon risalva con gli
   allegati (nuovo uid). `send_draft` invia una bozza salvata dopo la conferma, come `send_email`, e la toglie da
   Bozze. La bozza aperta nella finestra di scrittura non si tocca sul server.
+- **Cartelle nuove**: `create_folder` crea una cartella (al primo livello o dentro `parent`) dopo la conferma,
+  che mostra nome, cartella madre e casella. Il nome sul server segue lo schema delle altre (`INBOX.Ricevute`
+  sui server che le tengono dentro INBOX, con il loro separatore); prima di chiedere conferma rifiuta il nome
+  vuoto, quelli già presenti accanto anche con maiuscole diverse, il separatore e `* % " \` (`imap::plan_folder`).
+  Restituisce id, nome e cartella madre; le cartelle non si cancellano né si rinominano da Claude.
 - **Smistamento con Claude** (`settings.rs`): `get_jev_settings` e `get_mail_rules` leggono le domande di Jev, le
   regole e le risposte automatiche della casella, con le cartelle; `save_jev_settings` e `save_mail_rules` le
   sostituiscono (elenco intero: quello che manca si toglie, senza id è nuovo) dopo la conferma, che elenca che cosa

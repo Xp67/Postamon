@@ -269,6 +269,29 @@ pub fn definitions() -> Value {
             Kind::Write,
         ),
         tool(
+            "create_folder",
+            "Crea una cartella",
+            "Crea una cartella nuova nella casella, sul server di posta, dopo la conferma dell'utente in Postamon. \
+             Usala quando l'utente chiede una cartella che non c'è (prima guarda con list_folders), per esempio \
+             per spostarci dei messaggi o per una regola di smistamento. Il nome segue lo schema delle cartelle \
+             che ci sono già (\"INBOX.Ricevute\" sui server che le tengono dentro INBOX). Nomi validi: \
+             \"Ricevute\", \"Fornitori 2026\", \"Attività clienti\". Non validi: vuoto, un nome già presente \
+             accanto anche con maiuscole diverse (\"promozioni\" se c'è \"Promozioni\"), \"Fatture/2026\" o \
+             \"Fatture.2026\" quando / o . separano le cartelle sul server (per una sottocartella usa parent), \
+             e i caratteri * % \" \\. Non cancella e non rinomina cartelle. Restituisce folder (l'id da usare \
+             negli altri strumenti), name e parent.",
+            json!({
+                "account": account,
+                "name": { "type": "string", "description": "Nome della cartella, come lo vedrà l'utente. Es. \"Ricevute\"." },
+                "parent": {
+                    "type": "string",
+                    "description": "Cartella madre (da list_folders). Senza, la cartella va al primo livello.",
+                },
+            }),
+            &["name"],
+            Kind::Write,
+        ),
+        tool(
             "trash_messages",
             "Cestina messaggi",
             "Sposta messaggi nel cestino, dopo la conferma dell'utente in Postamon. Dal cestino si eliminano per \
@@ -281,7 +304,7 @@ pub fn definitions() -> Value {
             "request_status",
             "Esito di una conferma",
             "Esito di una richiesta che aspettava la conferma dell'utente in Postamon (invio, spostamento, \
-             cestino, add-on).",
+             cestino, cartella nuova, add-on).",
             json!({ "id": { "type": "integer", "description": "Numero della richiesta." } }),
             &["id"],
             Kind::Read,
@@ -424,6 +447,7 @@ pub async fn call(app: &AppHandle, state: &Arc<AppState>, client: &str, name: &s
         "send_draft" => send_draft(app, state, client, &args).await,
         "mark_messages" => mark_messages(app, state, &args).await,
         "move_messages" => move_messages(app, state, client, &args).await,
+        "create_folder" => create_folder(app, state, client, &args).await,
         "trash_messages" => trash_messages(app, state, client, &args).await,
         "request_status" => number(&args, "id")
             .map(|id| Outcome::ok(state.claude.confirms.status(id)))
@@ -1072,6 +1096,54 @@ async fn move_messages(app: &AppHandle, state: &Arc<AppState>, client: &str, arg
     Ok(Outcome::ok(state.claude.confirms.ask(app, client, "move", detail, action).await))
 }
 
+async fn create_folder(app: &AppHandle, state: &Arc<AppState>, client: &str, args: &Value) -> Result<Outcome> {
+    let acc = account(state, args)?;
+    let name = text(args, "name").unwrap_or("").trim().to_string();
+    let parent = match text(args, "parent").map(str::trim) {
+        Some(p) if !p.is_empty() => Some(folder(state, &acc, Some(p))?),
+        _ => None,
+    };
+    // I controlli prima della conferma: un nome che il server rifiuterebbe
+    // non arriva all'utente.
+    let planned = with_imap!(state, acc, |c| async { imap::plan_folder(c, &name, parent.as_deref()).await })?;
+    let parent_display = parent.as_ref().map(|p| folder_display(state, &acc, p));
+    let detail = json!({
+        "account": acc.email,
+        "name": name,
+        "parent": parent_display,
+        "folder": planned,
+    });
+    let (app2, state2) = (app.clone(), state.clone());
+    let action: Action = Box::new(move || {
+        async move {
+            let created = with_imap!(state2, acc, |c| async {
+                let created = imap::create_new_folder(c, &name, parent.as_deref()).await?;
+                let list = imap::list_folders(c).await?;
+                state2.store.replace_folders(&acc.id, &list)?;
+                Ok::<_, anyhow::Error>(created)
+            })?;
+            sync::emit_updated(&app2, &acc.id, &created);
+            let shown = folder_display(&state2, &acc, &created);
+            let parent = parent.map(|p| json!({ "folder": p, "name": folder_display(&state2, &acc, &p) }));
+            let place = match &parent {
+                Some(p) => format!("dentro «{}»", p["name"].as_str().unwrap_or_default()),
+                None => "al primo livello".to_string(),
+            };
+            let out = json!({
+                "created": true,
+                "account": acc.email,
+                "folder": created,
+                "name": shown,
+                "parent": parent,
+            });
+            // La prima riga è per l'utente (la mostra Postamon), il resto per Claude.
+            Ok(format!("Creata la cartella «{shown}» {place}.\n{}", serde_json::to_string_pretty(&out)?))
+        }
+        .boxed()
+    });
+    Ok(Outcome::ok(state.claude.confirms.ask(app, client, "folder", detail, action).await))
+}
+
 async fn trash_messages(app: &AppHandle, state: &Arc<AppState>, client: &str, args: &Value) -> Result<Outcome> {
     let acc = account(state, args)?;
     let source = folder(state, &acc, text(args, "folder"))?;
@@ -1254,7 +1326,7 @@ mod tests {
     fn definitions_are_complete() {
         let list = definitions();
         let tools = list.as_array().unwrap();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(!t["description"].as_str().unwrap().is_empty(), "{name}");

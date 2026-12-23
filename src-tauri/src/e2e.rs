@@ -196,6 +196,52 @@ async fn drafts_saved_found_and_replaced() {
     let _ = c.session.logout().await;
 }
 
+/// Crea una cartella di prova (e una sottocartella), controlla che compaia
+/// fra le cartelle e che i nomi sbagliati vengano rifiutati. Le cartelle
+/// restano sul server: le toglie solo con POSTAMON_E2E_PULISCI=1, cioè se
+/// chi lancia la prova lo conferma.
+#[tokio::test]
+async fn folder_created_listed_and_checked() {
+    if std::env::var_os("POSTAMON_E2E").is_none() {
+        eprintln!("POSTAMON_E2E non impostata: prova saltata");
+        return;
+    }
+    let acc = account();
+    let mut c = imap::connect(&acc, PASSWORD).await.unwrap();
+    let display = format!("Ricevute prova {}", std::process::id());
+
+    let planned = imap::plan_folder(&mut c, &display, None).await.unwrap();
+    let name = imap::create_new_folder(&mut c, &display, None).await.unwrap();
+    assert_eq!(name, planned, "la richiesta mostra il nome che poi si crea");
+    let store = Store::in_memory().unwrap();
+    store.replace_folders(&acc.id, &imap::list_folders(&mut c).await.unwrap()).unwrap();
+    let folders = store.folders(&acc.id).unwrap();
+    assert!(folders.iter().any(|f| f.name == name && f.display == display && f.depth == 0), "{folders:#?}");
+
+    let child = imap::create_new_folder(&mut c, "Città", Some(&name)).await.unwrap();
+    store.replace_folders(&acc.id, &imap::list_folders(&mut c).await.unwrap()).unwrap();
+    let folders = store.folders(&acc.id).unwrap();
+    assert!(folders.iter().any(|f| f.name == child && f.display == "Città" && f.depth == 1), "{folders:#?}");
+
+    let again = imap::create_new_folder(&mut c, &display.to_uppercase(), None).await.unwrap_err().to_string();
+    assert!(again.contains("c'è già la cartella"), "{again}");
+    let bad = imap::create_new_folder(&mut c, "Fatture*", None).await.unwrap_err().to_string();
+    assert!(bad.contains("«*»"), "{bad}");
+    let orphan = imap::create_new_folder(&mut c, "Ricevute", Some("Fantasma")).await.unwrap_err().to_string();
+    assert!(orphan.contains("cartella madre"), "{orphan}");
+    eprintln!("cartelle di prova: {name} e {child}");
+
+    if std::env::var_os("POSTAMON_E2E_PULISCI").is_some() {
+        c.session.delete(&child).await.unwrap();
+        c.session.delete(&name).await.unwrap();
+        let left = imap::list_folders(&mut c).await.unwrap();
+        assert!(!left.iter().any(|f| f.name == name || f.name == child));
+        eprintln!("cartelle di prova tolte");
+    } else {
+        eprintln!("cartelle di prova lasciate sul server: POSTAMON_E2E_PULISCI=1 per toglierle");
+    }
+}
+
 /// Prepara una cartella dati di prova con la casella del server di test e
 /// qualche messaggio realistico, per guardare l'interfaccia:
 /// POSTAMON_SEED=<cartella> cargo test seed_demo -- --nocapture

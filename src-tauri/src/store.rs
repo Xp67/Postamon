@@ -569,7 +569,8 @@ impl Store {
         let db = self.db();
         let mut stmt = db.prepare(
             "SELECT name, display, role, depth, selectable, unseen, total FROM folders
-             WHERE account = ?1 ORDER BY position, name COLLATE NOCASE",
+             WHERE account = ?1
+             ORDER BY position, replace(replace(name, '.', char(1)), '/', char(1)) COLLATE NOCASE",
         )?;
         let rows = stmt
             .query_map([account], |r| {
@@ -1558,6 +1559,24 @@ pub enum Flag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subfolders_follow_their_parent() {
+        let store = Store::in_memory().unwrap();
+        let f = |name: &str, depth: u32| FolderInfo {
+            name: name.into(),
+            display: name.rsplit('.').next().unwrap().into(),
+            role: None,
+            depth,
+            selectable: true,
+            position: 50,
+        };
+        store
+            .replace_folders("a", &[f("Ricevute prova", 0), f("Ricevute.Città", 1), f("Ricevute", 0), f("Ricevute prova.Uno", 1)])
+            .unwrap();
+        let names: Vec<String> = store.folders("a").unwrap().into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["Ricevute", "Ricevute.Città", "Ricevute prova", "Ricevute prova.Uno"]);
+    }
 
     fn row(uid: u32, date: i64) -> HeaderRow {
         HeaderRow { uid, date, subject: format!("m{uid}"), from_addr: format!("u{uid}@x.it"), ..Default::default() }

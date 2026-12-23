@@ -631,6 +631,154 @@ pub async fn create_folder(c: &mut Conn, display: &str) -> Result<String> {
     Ok(name)
 }
 
+/// Cartella che c'è già sul server, per i controlli di `new_folder_name`.
+struct Existing {
+    name: String,
+    delim: String,
+    /// `\NoInferiors`: non può avere sottocartelle.
+    no_inferiors: bool,
+    /// Nome come lo mostra Postamon ("Posta inviata" per "Sent").
+    display: String,
+}
+
+async fn existing_folders(c: &mut Conn) -> Result<(Vec<Existing>, String)> {
+    let names: Vec<async_imap::types::Name> = c.session.list(Some(""), Some("*")).await?.try_collect().await?;
+    let delim = names
+        .iter()
+        .find(|n| n.name().eq_ignore_ascii_case("INBOX"))
+        .and_then(|n| n.delimiter())
+        .or_else(|| names.iter().find_map(|n| n.delimiter()))
+        .unwrap_or("/")
+        .to_string();
+    let displays: HashMap<String, String> =
+        list_folders(c).await?.into_iter().map(|f| (f.name, f.display)).collect();
+    let list = names
+        .iter()
+        .map(|n| Existing {
+            name: n.name().to_string(),
+            delim: n.delimiter().unwrap_or(&delim).to_string(),
+            no_inferiors: n.attributes().iter().any(|a| matches!(a, NameAttribute::NoInferiors)),
+            display: displays.get(n.name()).cloned().unwrap_or_else(|| n.name().to_string()),
+        })
+        .collect();
+    Ok((list, delim))
+}
+
+/// Caratteri che non vanno nel nome di una cartella: `*` e `%` sono i jolly
+/// di LIST, virgolette e barra rovesciata molti server li rifiutano.
+const FOLDER_BAD_CHARS: &[char] = &['*', '%', '"', '\\'];
+const FOLDER_MAX_CHARS: usize = 100;
+
+/// Controlla il nome di una cartella nuova e restituisce il suo nome sul
+/// server, senza crearla. Con `parent` la cartella va dentro quella madre;
+/// senza, al primo livello, accanto alle altre (dentro "INBOX." sui server
+/// che le tengono lì, come Aruba). Rifiuta il nome vuoto, i caratteri che il
+/// server non accetta e i nomi già presenti accanto, anche con maiuscole
+/// diverse.
+fn new_folder_name(display: &str, parent: Option<&str>, existing: &[Existing], delim: &str) -> Result<String> {
+    let leaf = display.trim();
+    if leaf.is_empty() {
+        return Err(anyhow!("Scrivi il nome della cartella, per esempio «Ricevute»"));
+    }
+    let mut bad: Vec<String> = leaf
+        .chars()
+        .filter(|ch| FOLDER_BAD_CHARS.contains(ch) || (!delim.is_empty() && delim.contains(*ch)))
+        .map(|ch| format!("«{ch}»"))
+        .collect();
+    bad.dedup();
+    if !bad.is_empty() {
+        let separator = if delim.is_empty() {
+            String::new()
+        } else {
+            format!(" «{delim}» separa le cartelle su questo server, quindi non può stare nel nome.")
+        };
+        return Err(anyhow!(
+            "Il nome «{leaf}» contiene {}, che il server non accetta in un nome di cartella.{separator} \
+             Per una sottocartella usa parent.",
+            bad.join(", ")
+        ));
+    }
+    if leaf.chars().any(char::is_control) {
+        return Err(anyhow!("Il nome della cartella non può contenere a capo, tabulazioni o caratteri invisibili"));
+    }
+    if leaf.chars().count() > FOLDER_MAX_CHARS {
+        return Err(anyhow!("Il nome della cartella è troppo lungo: al massimo {FOLDER_MAX_CHARS} caratteri"));
+    }
+
+    let top_prefix = format!("INBOX{delim}");
+    let nested = existing.iter().any(|e| {
+        e.name.len() > top_prefix.len() && e.name.get(..top_prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&top_prefix))
+    });
+    let (prefix, parent_display) = match parent {
+        Some(p) => {
+            let found = existing
+                .iter()
+                .find(|e| e.name == p)
+                .or_else(|| existing.iter().find(|e| e.name.eq_ignore_ascii_case(p)))
+                .ok_or_else(|| anyhow!("Sul server non c'è la cartella madre «{p}»: le cartelle si vedono con list_folders"))?;
+            if found.no_inferiors {
+                return Err(anyhow!("La cartella «{}» non può contenere sottocartelle su questo server", found.display));
+            }
+            (format!("{}{}", found.name, found.delim), Some(found.display.clone()))
+        }
+        None if nested => (top_prefix.clone(), None),
+        None => (String::new(), None),
+    };
+    // Al primo livello dei server "INBOX." la cartella madre è INBOX, ma
+    // per l'utente è il primo livello.
+    let top = parent_display.is_none() || (nested && prefix.eq_ignore_ascii_case(&top_prefix));
+
+    // Le cartelle accanto alla nuova, con il loro ultimo pezzo di nome.
+    let sibling = |e: &Existing| -> Option<String> {
+        if top && e.name.eq_ignore_ascii_case("INBOX") {
+            return Some(e.name.clone());
+        }
+        let rest = if prefix.is_empty() {
+            e.name.as_str()
+        } else {
+            match e.name.get(..prefix.len()) {
+                Some(p) if p.eq_ignore_ascii_case(&prefix) => &e.name[prefix.len()..],
+                _ => return None,
+            }
+        };
+        (!rest.is_empty() && (delim.is_empty() || !rest.contains(delim))).then(|| decode_utf7(rest))
+    };
+    let wanted = leaf.to_lowercase();
+    let clash = existing.iter().find(|e| {
+        sibling(e).is_some_and(|leaf| leaf.to_lowercase() == wanted || e.display.to_lowercase() == wanted)
+    });
+    if let Some(e) = clash {
+        let place = match (&parent_display, top) {
+            (Some(p), false) => format!("Dentro «{p}»"),
+            _ => "Al primo livello".to_string(),
+        };
+        return Err(anyhow!(
+            "{place} c'è già la cartella «{}»: i nomi si confrontano senza badare alle maiuscole. Scegli un altro nome.",
+            e.display
+        ));
+    }
+    Ok(format!("{prefix}{}", encode_utf7(leaf)))
+}
+
+/// Nome sul server della cartella che `create_new_folder` creerebbe, con
+/// gli stessi controlli: serve per mostrare la richiesta prima di crearla.
+pub async fn plan_folder(c: &mut Conn, display: &str, parent: Option<&str>) -> Result<String> {
+    let (existing, delim) = existing_folders(c).await?;
+    new_folder_name(display, parent, &existing, &delim)
+}
+
+/// Crea una cartella nuova, dopo i controlli di `new_folder_name`; a
+/// differenza di `create_folder` un nome già presente è un errore.
+pub async fn create_new_folder(c: &mut Conn, display: &str, parent: Option<&str>) -> Result<String> {
+    let name = plan_folder(c, display, parent).await?;
+    c.session
+        .create(&name)
+        .await
+        .with_context(|| format!("Il server non ha creato la cartella «{}»", display.trim()))?;
+    let _ = c.session.subscribe(&name).await;
+    Ok(name)
+}
+
 /// Codifica un nome di cartella in UTF-7 modificato, il contrario di `decode_utf7`.
 pub fn encode_utf7(s: &str) -> String {
     fn flush(out: &mut String, pending: &mut Vec<u16>) {
@@ -705,5 +853,65 @@ mod tests {
     fn compresses_uid_sets() {
         assert_eq!(uid_set(&[7, 1, 2, 3, 9, 10]), "1:3,7,9:10");
         assert_eq!(uid_set(&[5]), "5");
+    }
+
+    fn aruba() -> Vec<Existing> {
+        [("INBOX", "Posta in arrivo"), ("INBOX.Sent", "Posta inviata"), ("INBOX.Promozioni", "Promozioni"),
+         ("INBOX.Attivit&AOA-", "Attività"), ("INBOX.Meta", "Meta")]
+            .iter()
+            .map(|(name, display)| Existing {
+                name: name.to_string(),
+                delim: ".".into(),
+                no_inferiors: false,
+                display: display.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn new_folder_names_follow_the_server() {
+        let list = aruba();
+        assert_eq!(new_folder_name(" Ricevute ", None, &list, ".").unwrap(), "INBOX.Ricevute");
+        assert_eq!(new_folder_name("Ricevute", Some("INBOX.Meta"), &list, ".").unwrap(), "INBOX.Meta.Ricevute");
+        assert_eq!(new_folder_name("Città", Some("inbox.meta"), &list, ".").unwrap(), "INBOX.Meta.Citt&AOA-");
+        // Dentro INBOX dei server "INBOX." è il primo livello.
+        assert_eq!(new_folder_name("Fatture", Some("INBOX"), &list, ".").unwrap(), "INBOX.Fatture");
+        // Server senza prefisso, con la barra.
+        let flat: Vec<Existing> = [("INBOX", "Posta in arrivo"), ("Sent", "Posta inviata"), ("Clienti", "Clienti")]
+            .iter()
+            .map(|(n, d)| Existing { name: n.to_string(), delim: "/".into(), no_inferiors: false, display: d.to_string() })
+            .collect();
+        assert_eq!(new_folder_name("Ricevute", None, &flat, "/").unwrap(), "Ricevute");
+        assert_eq!(new_folder_name("Ricevute", Some("Clienti"), &flat, "/").unwrap(), "Clienti/Ricevute");
+        assert_eq!(new_folder_name("Clienti.2026", None, &flat, "/").unwrap(), "Clienti.2026");
+    }
+
+    #[test]
+    fn new_folder_names_refuse_bad_ones() {
+        let list = aruba();
+        let err = |name: &str, parent: Option<&str>| new_folder_name(name, parent, &list, ".").unwrap_err().to_string();
+        assert!(err("  ", None).contains("Scrivi il nome"));
+        assert!(err("PROMOZIONI", None).contains("c'è già la cartella «Promozioni»"), "{}", err("PROMOZIONI", None));
+        assert!(err("attività", None).contains("«Attività»"));
+        assert!(err("posta inviata", None).contains("«Posta inviata»"));
+        assert!(err("Inbox", None).contains("«Posta in arrivo»"));
+        assert!(err("Fatture.2026", None).contains("«.» separa le cartelle"));
+        assert!(err("Tutto*", None).contains("«*»"));
+        assert!(err("50%", None).contains("«%»"));
+        assert!(err("a\tb", None).contains("caratteri invisibili"));
+        assert!(err(&"x".repeat(101), None).contains("troppo lungo"));
+        assert!(err("Ricevute", Some("Fantasma")).contains("non c'è la cartella madre «Fantasma»"));
+        // Lo stesso nome in un'altra cartella va bene.
+        assert_eq!(new_folder_name("Promozioni", Some("INBOX.Meta"), &list, ".").unwrap(), "INBOX.Meta.Promozioni");
+        let mut list = aruba();
+        list.push(Existing { name: "INBOX.Meta.Ricevute".into(), delim: ".".into(), no_inferiors: false, display: "Ricevute".into() });
+        list[4].no_inferiors = true;
+        let e = new_folder_name("ricevute", Some("INBOX.Meta"), &list, ".").unwrap_err().to_string();
+        assert!(e.contains("non può contenere sottocartelle"), "{e}");
+        list[4].no_inferiors = false;
+        let e = new_folder_name("ricevute", Some("INBOX.Meta"), &list, ".").unwrap_err().to_string();
+        assert!(e.starts_with("Dentro «Meta» c'è già la cartella «Ricevute»"), "{e}");
+        // Al primo livello "Ricevute" dentro Meta non conta.
+        assert_eq!(new_folder_name("Ricevute", None, &list, ".").unwrap(), "INBOX.Ricevute");
     }
 }
